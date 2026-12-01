@@ -4,13 +4,15 @@
 
 ## Install
 
-Install from a checkout with Python 3.10 or later.
+Install from a checkout using uv and Python 3.10 or later.
 
 ```bash
-python -m pip install .
+uv sync --locked
 ```
 
 ## List resources
+
+Save the example as `inventory.py` in the checkout and run it with `uv run --locked python inventory.py`.
 
 ```python
 import json
@@ -55,11 +57,11 @@ AWS has no single inventory API with complete coverage of every resource type. C
 
 `coverage` records each collector's outcome, including collectors that succeeded and found zero resources. `issues` identifies observed gaps and errors, and `partial` indicates that at least one issue was observed. An issue-free scan means the selected operations completed without a reported issue. AWS resources outside their coverage can still exist.
 
-## Tests
+## Test and build
 
 ```bash
-python -m pip install -e ".[test]"
-python -m pytest
+uv run --locked --extra test pytest
+uv build
 ```
 
-The tests stub AWS responses and run without AWS credentials.
+The tests stub AWS responses and run without AWS credentials. Commit changes to `uv.lock` when updating dependencies.
