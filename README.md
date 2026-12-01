@@ -10,9 +10,17 @@ Install from a checkout using uv and Python 3.10 or later.
 uv sync --locked
 ```
 
-## List resources
+## Run from the terminal
 
-Save the example as `inventory.py` in the checkout and run it with `uv run --locked python inventory.py`.
+```bash
+uv run --locked aws-inventory
+uv run --locked aws-inventory --profile development --region us-east-1 > inventory.json
+uv run --locked aws-inventory --help
+```
+
+The command writes JSON to stdout. It exits with code `0` when collectors report no issues and `3` when it produces a partial report. A scan that cannot start exits with code `1`. Invalid command syntax exits with code `2`. Diagnostics go to stderr.
+
+## Use from Python
 
 ```python
 import json
