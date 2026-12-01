@@ -10,6 +10,9 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["boto3>=1.42.0"]
 
+[project.scripts]
+aws-inventory = "aws_tear_down.cli:main"
+
 [project.urls]
 Repository = "https://github.com/lambdawalker/python.aws.tear-down"
 
