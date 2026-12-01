@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aws-tear-down"
+version = "0.1.0"
+description = "Read-only inventory of resources in an AWS account"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["boto3>=1.42.0"]
+
+[project.urls]
+Repository = "https://github.com/lambdawalker/python.aws.tear-down"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

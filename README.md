@@ -1,1 +1,65 @@
-# python.aws.tear-down
+# AWS account inventory
+
+`aws-tear-down` is a Python library for listing the infrastructure resources visible to AWS credentials in one account. It discovers enabled regions, scans regional and global APIs, and combines duplicate records by ARN when available. It makes read-only requests and returns resource identity metadata.
+
+## Install
+
+Install from a checkout with Python 3.10 or later.
+
+```bash
+python -m pip install .
+```
+
+## List resources
+
+```python
+import json
+
+from aws_tear_down import list_resources
+
+inventory = list_resources(profile_name="development")
+
+for resource in inventory.resources:
+    print(resource.region, resource.resource_type, resource.arn or resource.resource_id)
+
+for issue in inventory.issues:
+    print(issue.region, issue.source, issue.operation, issue.code, issue.message)
+
+with open("inventory.json", "w", encoding="utf-8") as report:
+    json.dump(inventory.to_dict(), report, indent=2)
+```
+
+Omit `profile_name` to use the standard boto3 credential chain. Pass `session=` to use an existing boto3 session, such as one configured for an assumed role. STS identifies the AWS account and partition before any collectors run. Use `expected_account_id=` to require a specific account. To limit regional discovery, pass `regions=("us-east-1", "us-west-2")`. Global resources remain in scope. If S3 confirms bucket ownership but cannot report a region, the bucket is returned with a coverage issue. `home_region=` overrides the session's default region for STS, region discovery, and applicable global calls.
+
+```python
+inventory = list_resources(
+    expected_account_id="123456789012",
+    sources=("native", "resource-explorer", "tagging", "config"),
+    cloud_control_types=("AWS::DataSync::Agent",),
+)
+```
+
+## Discovery and permissions
+
+| Source | Scope and permissions |
+| --- | --- |
+| `native` | Default. Direct service APIs inventory common resources, including VPCs and EC2 instances, volumes and snapshots, S3 buckets, IAM, Route 53, CloudFront, Lambda, DynamoDB, API Gateway, ECS, EKS, RDS, queues, secrets, and keys. Grant the service-specific read permissions for the resources you need. |
+| `resource-explorer` | Default. Uses `ListResources` with existing active user-owned indexes and existing views. Pass `explorer_view_arn=` for a particular view, such as an aggregator view. Grant `resource-explorer-2:Search`, `ListIndexes`, `GetIndex`, `GetDefaultView`, and `GetView` in the regions you scan. A filtered view, missing index, indexing delay, or unsupported resource type can leave gaps. See [Resource Explorer permissions](https://docs.aws.amazon.com/resource-explorer/latest/userguide/security_iam_id-based-policy-examples.html) and [supported types](https://docs.aws.amazon.com/resource-explorer/latest/userguide/supported-resource-types.html). |
+| `tagging` | Default. Uses `tag:GetResources` to find tagged or previously tagged resources. See [Resource Groups Tagging API](https://docs.aws.amazon.com/resourcegroupstagging/latest/APIReference/API_GetResources.html). |
+| `config` | Opt in through `sources`. Requires `config:SelectResourceConfig`, `config:DescribeConfigurationRecorderStatus`, and `config:DescribeConfigurationRecorders`. Queries existing recorders, whose configured resource types and recording frequency determine coverage. An all-supported recorder can exclude global IAM resources. See [AWS Config advanced queries](https://docs.aws.amazon.com/config/latest/developerguide/querying-AWS-resources.html). |
+| `cloud-control` | Pass `cloud_control_types=` to add this source. Requires `cloudformation:ListResources` and the resource type's underlying read permissions. Use types with a list handler that can run without a parent resource model. See [Cloud Control discovery](https://docs.aws.amazon.com/cloudcontrolapi/latest/userguide/resource-operations-list.html). |
+
+Automatic region discovery uses `ec2:DescribeRegions` with `account:ListRegions` as a fallback. If both fail, supply an explicit list of regions. Provide region lists and source settings that match the scope of the report.
+
+AWS has no single inventory API with complete coverage of every resource type. Coverage depends on the APIs, the caller's permissions, and source configuration. This is an infrastructure inventory. It excludes data-plane enumeration such as S3 objects and DynamoDB items. Resource IDs and type names may differ between AWS sources, so records without a common ARN can appear separately.
+
+`coverage` records each collector's outcome, including collectors that succeeded and found zero resources. `issues` identifies observed gaps and errors, and `partial` indicates that at least one issue was observed. An issue-free scan means the selected operations completed without a reported issue. AWS resources outside their coverage can still exist.
+
+## Tests
+
+```bash
+python -m pip install -e ".[test]"
+python -m pytest
+```
+
+The tests stub AWS responses and run without AWS credentials.
