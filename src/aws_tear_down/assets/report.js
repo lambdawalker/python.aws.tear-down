@@ -9,8 +9,8 @@
     "header-account", "header-account-id",
     "resource-count", "type-count", "region-count", "issues", "filters", "search",
     "sort", "from", "through", "date-state", "dates-toggle", "dates-active", "date-filters",
-    "region-search", "region-options", "region-active", "region-clear",
-    "type-search", "type-options", "type-active", "type-clear",
+    "region-search", "region-options", "region-active", "region-clear", "region-resize",
+    "type-search", "type-options", "type-active", "type-clear", "type-resize",
     "result-count", "results-heading", "view-table", "view-grid",
     "selection", "selected-total", "select-page", "select-page-all", "clear-selection", "delete-selection", "delete-results",
     "delete-results-title", "delete-results-summary", "delete-results-list", "dismiss-delete-results", "rescan-delete-results",
@@ -197,6 +197,53 @@
     badge.hidden = selected.size === 0;
     badge.textContent = `${number.format(selected.size)} active`;
     ui[`${kind}-clear`].disabled = selected.size === 0;
+  }
+
+  function enableFacetResize(options, handle) {
+    const minHeight = Number.parseFloat(getComputedStyle(options).minHeight);
+    const maxHeight = 720;
+    const step = 24;
+    let drag = null;
+
+    handle.setAttribute("aria-valuemin", minHeight);
+    handle.setAttribute("aria-valuemax", maxHeight);
+    new ResizeObserver(() => {
+      const height = options.offsetHeight;
+      if (!height) return;
+      handle.setAttribute("aria-valuenow", height);
+      handle.setAttribute("aria-valuetext", `${height} pixels tall`);
+    }).observe(options);
+
+    function resize(height) {
+      const clamped = Math.min(maxHeight, Math.max(minHeight, height));
+      options.style.setProperty("--facet-height", `${clamped}px`);
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      event.preventDefault();
+      handle.focus({ preventScroll: true });
+      drag = { pointerId: event.pointerId, y: event.clientY, height: options.offsetHeight };
+      handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (drag?.pointerId === event.pointerId) resize(drag.height + event.clientY - drag.y);
+    });
+    handle.addEventListener("lostpointercapture", () => { drag = null; });
+
+    handle.addEventListener("keydown", (event) => {
+      const height = options.offsetHeight;
+      const sizes = {
+        ArrowUp: height - step,
+        ArrowDown: height + step,
+        Home: minHeight,
+        End: maxHeight,
+      };
+      if (!Object.hasOwn(sizes, event.key)) return;
+      event.preventDefault();
+      resize(sizes[event.key]);
+      handle.scrollIntoView({ block: "nearest" });
+    });
   }
 
   function useReport(inventory, scan = null) {
@@ -897,6 +944,7 @@
     requestAnimationFrame(render);
   });
   for (const kind of ["region", "type"]) {
+    enableFacetResize(ui[`${kind}-options`], ui[`${kind}-resize`]);
     ui[`${kind}-search`].addEventListener("input", () => updateFacet(kind));
     ui[`${kind}-clear`].addEventListener("click", () => {
       facets[kind].selected.clear();
