@@ -28,6 +28,7 @@ _REGION = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+-[0-9]+")
 _EVENT_BUS = r"[.\-_A-Za-z0-9/]{1,256}"
 _EVENT_RULE = r"[.\-_A-Za-z0-9]{1,64}"
 _ECR_COMPONENT = r"[a-z0-9]+(?:(?:\.|__?|-+)[a-z0-9]+)*"
+_IAM_ROLE_PATH = re.compile(r"[A-Za-z0-9+=,.@_/-]{0,510}")
 
 
 class DeletionBlocked(RuntimeError):
@@ -38,15 +39,16 @@ class DeletionBlocked(RuntimeError):
 class DeleteAction:
     confirmation: str
     effect: str
+    region: str | None
+    permission_targets: tuple[tuple[str, str], ...]
     _service: str
     _operation: str
-    _region: str
     _parameters: Mapping[str, str | bool]
 
-    def execute(self, session: ClientSession) -> None:
+    def execute(self, session: ClientSession, *, home_region: str | None = None) -> None:
         """Submit one native deletion using the already verified session."""
         api = session.client(
-            self._service, region_name=self._region, config=_DELETE_CONFIG
+            self._service, region_name=self.region or home_region, config=_DELETE_CONFIG
         )
         if self._operation == "delete_table":
             _check_dynamo_table(
@@ -175,6 +177,14 @@ _OPERATIONS = {
         "Permanently deletes the certificate and its associated private key in ACM. AWS rejects deletion while it is in use.",
         use_arn=True,
     ),
+    "AWS::IAM::Role": _Spec(
+        "iam",
+        "delete_role",
+        "RoleName",
+        "role/",
+        r"[A-Za-z0-9_+=,.@-]{1,64}",
+        "Permanently deletes the IAM role. Remove inline policies, managed policy attachments, and instance profile associations first.",
+    ),
 }
 
 
@@ -237,10 +247,16 @@ def deletion_action(resource: Resource, partition: str) -> DeleteAction | None:
         spec is None
         or "native" not in resource.sources
         or not arn
-        or not region
-        or _region_partition(region) != partition
         or not _ACCOUNT.fullmatch(account)
     ):
+        return None
+    if spec.service == "iam":
+        if (
+            region is not None
+            or partition not in _endpoint_resolver().get_available_partitions()
+        ):
+            return None
+    elif not region or _region_partition(region) != partition:
         return None
 
     identifier = resource.resource_id
@@ -249,7 +265,7 @@ def deletion_action(resource: Resource, partition: str) -> DeleteAction | None:
     if not re.fullmatch(spec.identifier_pattern, identifier):
         return None
 
-    arn_region, arn_account = region, account
+    arn_region, arn_account = region or "", account
     if spec.service == "s3":
         if not _bucket_name_valid(identifier):
             return None
@@ -258,7 +274,18 @@ def deletion_action(resource: Resource, partition: str) -> DeleteAction | None:
         # EC2 snapshot ARNs omit the account; the native list uses OwnerIds=self.
         arn_account = ""
     arn_prefix = f"arn:{partition}:{spec.service}:{arn_region}:{arn_account}:"
-    if arn != f"{arn_prefix}{spec.path_prefix}{identifier}":
+    if spec.service == "iam":
+        role_prefix = f"{arn_prefix}{spec.path_prefix}"
+        if not arn.startswith(role_prefix):
+            return None
+        path, _, name = arn.removeprefix(role_prefix).rpartition("/")
+        if (
+            name != identifier
+            or not _IAM_ROLE_PATH.fullmatch(path)
+            or path.partition("/")[0] in {"aws-service-role", "aws-reserved"}
+        ):
+            return None
+    elif arn != f"{arn_prefix}{spec.path_prefix}{identifier}":
         return None
 
     parameters: dict[str, str | bool] = {
@@ -284,11 +311,23 @@ def deletion_action(resource: Resource, partition: str) -> DeleteAction | None:
             Name=name, EventBusName=f"{arn_prefix}event-bus/{bus or 'default'}"
         )
 
+    api_action = spec.operation.title().replace("_", "")
+    permission_targets = ((f"{spec.service}:{api_action}", arn),)
+    if spec.operation == "delete_table":
+        permission_targets += (
+            ("dynamodb:DescribeTable", arn),
+            (
+                "dynamodb:DescribeGlobalTable",
+                f"arn:{partition}:dynamodb::{account}:global-table/{identifier}",
+            ),
+        )
+
     return DeleteAction(
-        identifier,
-        spec.effect,
-        spec.service,
-        spec.operation,
-        region,
-        MappingProxyType(parameters),
+        confirmation=identifier,
+        effect=spec.effect,
+        region=region,
+        permission_targets=permission_targets,
+        _service=spec.service,
+        _operation=spec.operation,
+        _parameters=MappingProxyType(parameters),
     )
