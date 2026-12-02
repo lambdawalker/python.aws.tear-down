@@ -32,6 +32,32 @@ The generated page includes the inventory and works offline. Use **Open JSON** t
 
 `created_at` is a UTC timestamp when a supported AWS API provides creation information, or `null` when it is unavailable. The date filter excludes unknown dates, and date sorts put them last. AWS reports an S3 bucket creation date that can change after some edits. For EC2 instances, the inventory uses the initial primary network interface attachment time when available.
 
+### Delete resources in the local dashboard
+
+```bash
+uv run --locked aws-inventory --web
+```
+
+Choose an AWS profile or the default credential chain, then select **Scan**. Use `--profile` to preselect a profile. Use `--no-open` to print the browser URL, or `--port` to choose its local port. The dashboard connects to AWS from the machine running the command.
+
+Open an eligible resource card and choose **Delete resource**. The confirmation displays the account, region, resource identifier, and deletion effect. Enter the identifier shown to send one deletion request. AWS may complete it asynchronously. Scan again to check the resource's current state.
+
+Delete actions are available for the following native inventory records. AWS enforces the selected profile's permissions, dependency checks, and service deletion protections.
+
+| AWS resources | Actions used for deletion |
+| --- | --- |
+| Empty S3 bucket | `s3:DeleteBucket` |
+| Lambda function | `lambda:DeleteFunction` |
+| Single-Region DynamoDB table | `dynamodb:DescribeTable`, `dynamodb:DescribeGlobalTable`, `dynamodb:DeleteTable` |
+| EC2 volume, snapshot, security group | `ec2:DeleteVolume`, `ec2:DeleteSnapshot`, `ec2:DeleteSecurityGroup` |
+| SQS queue and SNS topic | `sqs:DeleteQueue`, `sns:DeleteTopic` |
+| Empty private ECR repository | `ecr:DeleteRepository` |
+| CloudWatch Logs log group | `logs:DeleteLogGroup` |
+| EventBridge rule or non-default event bus | `events:DeleteRule`, `events:DeleteEventBus` |
+| ACM certificate | `acm:DeleteCertificate` |
+
+Close the server with Ctrl+C. JSON imports and HTML exports are available for offline browsing.
+
 ## Use from Python
 
 ```python

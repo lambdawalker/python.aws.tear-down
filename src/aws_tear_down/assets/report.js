@@ -3,12 +3,16 @@
 
   const PAGE_SIZE = 48;
   const byId = (id) => document.getElementById(id);
+  const localToken = document.querySelector('meta[name="aws-inventory-token"]');
   const ui = Object.fromEntries([
-    "open-file", "file", "import-error", "welcome", "dashboard", "sample", "account",
+    "open-file", "file", "import-error", "welcome", "dashboard", "heading", "sample", "account",
     "resource-count", "type-count", "region-count", "issues", "filters", "search",
     "type", "region", "sort", "from", "through", "date-state", "result-count",
     "cards", "card", "empty", "empty-message", "pagination", "previous", "page",
-    "next", "details", "detail-title", "detail-content",
+    "next", "details", "detail-title", "detail-content", "resource-actions",
+    "local-scan", "scan-controls", "aws-profile", "scan", "reload-profiles", "scan-status",
+    "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-close", "delete-form",
+    "delete-target", "delete-identifier", "delete-confirmation", "delete-validation", "delete-error", "delete-submit",
   ].map((id) => [id, byId(id)]));
   const number = new Intl.NumberFormat("en");
   const date = new Intl.DateTimeFormat("en", {
@@ -49,6 +53,12 @@
   let resources = [];
   let currentPage = 0;
   let importVersion = 0;
+  let profilesReady = false;
+  let scanBusy = false;
+  let liveScan = null;
+  let scanValid = false;
+  let pendingDeletion = null;
+  let deleteBusy = false;
 
   function validate(inventory) {
     if (
@@ -62,7 +72,7 @@
     return inventory;
   }
 
-  function normalize(row) {
+  function normalize(row, live) {
     const type = row.resource_type;
     const kind = type.toLowerCase().replace(/[-_]/g, "");
     const [service, subtype] = kind.startsWith("aws::") ?
@@ -79,8 +89,10 @@
     const timestamp = typeof row.created_at === "string" &&
       /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(row.created_at) ? Date.parse(row.created_at) : NaN;
     const created = Number.isFinite(timestamp) ? new Date(timestamp) : null;
+    const deletion = live && row.delete && ["id", "confirmation", "effect"].every((key) =>
+      typeof row.delete[key] === "string" && row.delete[key] !== "") ? row.delete : null;
     return {
-      arn, icon, name, region, type, created,
+      arn, icon, name, region, type, created, deletion, deletionMessage: null,
       day: created ? created.toISOString().slice(0, 10) : "",
       id: row.resource_id,
       sources: Array.isArray(row.sources) ? row.sources.filter((source) => typeof source === "string") : [],
@@ -95,13 +107,19 @@
     }
   }
 
-  function useReport(inventory) {
-    report = validate(inventory);
-    resources = report.resources.map(normalize);
+  function useReport(inventory, scan = null) {
+    const nextReport = validate(inventory);
+    const nextResources = nextReport.resources.map((row) => normalize(row, scan !== null));
+    report = nextReport;
+    resources = nextResources;
+    liveScan = scan;
+    scanValid = scan !== null;
     const types = resources.map((item) => item.type);
     setOptions(ui.type, types);
     setOptions(ui.region, resources.map((item) => item.region), (region) => regionLabels.get(region) ?? region);
     ui.account.textContent = report.account_id;
+    ui["scan-context"].hidden = !liveScan;
+    ui["scan-profile"].textContent = liveScan ? profileLabel(liveScan.profile) : "";
     ui.sample.hidden = report.demo !== true;
     ui["resource-count"].textContent = number.format(resources.length);
     ui["type-count"].textContent = number.format(new Set(types).size);
@@ -194,28 +212,22 @@
     created.textContent = item.created ? date.format(item.created) : "Unknown date";
     if (item.created) created.dateTime = item.created.toISOString();
     else created.classList.add("unknown");
+    card.querySelector(".card-requested").hidden = item.deletionMessage === null;
     iconFor(card.querySelector(".service-icon"), item.icon);
-    card.addEventListener("click", () => openResource(item));
+    card.addEventListener("click", () => openResource(item, card));
     return card;
   }
 
-  function showDetails(title, body) {
+  function showDetails(title, ...body) {
     ui["detail-title"].textContent = title;
-    ui["detail-content"].replaceChildren(body);
+    ui["detail-content"].replaceChildren(...body);
     ui.details.showModal();
   }
 
-  function openResource(item) {
+  function detailList(fields) {
     const details = document.createElement("dl");
     details.className = "detail-list";
-    for (const [label, value] of [
-      ["Resource type", item.type],
-      ["Region", regionLabels.get(item.region) ?? item.region],
-      ["Created (UTC)", item.created ? item.created.toISOString() : "Unknown"],
-      ["Resource ID", item.id],
-      ["ARN", item.arn],
-      ["Sources", item.sources.join(", ")],
-    ]) {
+    for (const [label, value] of fields) {
       if (!value) continue;
       const term = document.createElement("dt");
       const description = document.createElement("dd");
@@ -223,7 +235,53 @@
       description.textContent = value;
       details.append(term, description);
     }
-    showDetails(item.name, details);
+    return details;
+  }
+
+  function openResource(item, card) {
+    const details = detailList([
+      ["Resource type", item.type],
+      ["Region", regionLabels.get(item.region) ?? item.region],
+      ["Created (UTC)", item.created ? item.created.toISOString() : "Unknown"],
+      ["Resource ID", item.id],
+      ["ARN", item.arn],
+      ["Sources", item.sources.join(", ")],
+    ]);
+    const scan = liveScan;
+    if (item.deletionMessage === null && !canDelete(item, scan)) {
+      showDetails(item.name, details);
+      return;
+    }
+
+    const actions = ui["resource-actions"].content.firstElementChild.cloneNode(true);
+    const deleteButton = actions.querySelector(".resource-delete");
+    const rescan = actions.querySelector(".resource-rescan");
+    const result = actions.querySelector(".deletion-result");
+    const status = actions.querySelector(".deletion-status");
+    const message = actions.querySelector(".deletion-message");
+    function showRequested() {
+      deleteButton.hidden = true;
+      result.hidden = false;
+      status.textContent = "Deletion requested";
+      message.textContent = item.deletionMessage;
+      message.hidden = !item.deletionMessage;
+    }
+    if (item.deletionMessage !== null) showRequested();
+    deleteButton.addEventListener("click", () => confirmDeletion(item, scan, () => {
+      card.querySelector(".card-requested").hidden = false;
+      showRequested();
+      rescan.focus();
+    }));
+    rescan.addEventListener("click", () => {
+      ui.details.close();
+      if (selectedProfile() === scan.profile) {
+        scanResources();
+      } else {
+        ui["scan-status"].textContent = `Choose ${profileLabel(scan.profile)} to rescan this inventory.`;
+        ui["aws-profile"].focus();
+      }
+    });
+    showDetails(item.name, details, actions);
   }
 
   function openCoverage() {
@@ -252,6 +310,177 @@
     showDetails("Coverage issues", list);
   }
 
+  async function inventoryRequest(path, body) {
+    const headers = { "X-AWS-Inventory-Token": localToken.content };
+    const request = { headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      request.method = "POST";
+      request.body = JSON.stringify(body);
+    }
+    let response;
+    try {
+      response = await fetch(path, request);
+    } catch {
+      throw new Error("Could not reach the local AWS Inventory server.");
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new Error("The local AWS Inventory server returned an unreadable response.");
+    }
+    if (!response.ok) {
+      throw new Error(payload?.error || "The local AWS Inventory server could not complete the request.");
+    }
+    return payload;
+  }
+
+  function profileLabel(profile) {
+    return profile ?? "Default credential chain";
+  }
+
+  function selectedProfile() {
+    const option = ui["aws-profile"].selectedOptions[0];
+    if (!option || option.disabled) return undefined;
+    return option.value || null;
+  }
+
+  function updateScanControls() {
+    const profile = selectedProfile();
+    const rescan = liveScan && liveScan.profile === profile;
+    ui["aws-profile"].disabled = scanBusy || !profilesReady;
+    ui.scan.disabled = scanBusy || !profilesReady || profile === undefined;
+    ui.scan.textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
+    ui["open-file"].disabled = scanBusy;
+    ui["scan-controls"].setAttribute("aria-busy", String(scanBusy));
+  }
+
+  async function loadProfiles() {
+    ui["scan-status"].textContent = "Loading AWS profiles…";
+    ui["scan-error"].hidden = true;
+    ui["reload-profiles"].hidden = true;
+    try {
+      const data = await inventoryRequest("/api/profiles");
+      if (!Array.isArray(data?.profiles) || !data.profiles.every((name) => typeof name === "string" && name)) {
+        throw new Error("The server did not return a list of AWS profiles.");
+      }
+      const select = ui["aws-profile"];
+      for (const name of [...new Set(data.profiles)].sort(compare)) {
+        select.add(new Option(name, name, false, name === data.preferred_profile));
+      }
+      profilesReady = true;
+    } catch (error) {
+      ui["scan-error"].textContent = error.message;
+      ui["scan-error"].hidden = false;
+      ui["reload-profiles"].hidden = false;
+    } finally {
+      ui["scan-status"].textContent = "";
+      updateScanControls();
+    }
+  }
+
+  async function scanResources() {
+    const profile = selectedProfile();
+    if (scanBusy || deleteBusy || !profilesReady || profile === undefined) return;
+    importVersion += 1;
+    scanBusy = true;
+    scanValid = false;
+    ui["import-error"].hidden = true;
+    ui["scan-error"].hidden = true;
+    ui["scan-status"].textContent = `Scanning with ${profileLabel(profile)}…`;
+    updateScanControls();
+    try {
+      const inventory = await inventoryRequest("/api/scan", { profile });
+      if (typeof inventory?.scan_id !== "string" || !inventory.scan_id || inventory.profile !== profile) {
+        throw new Error("The server did not return a scan for the selected AWS profile.");
+      }
+      useReport(inventory, { id: inventory.scan_id, profile: inventory.profile, account: inventory.account_id });
+      ui["scan-status"].textContent = "Scan finished.";
+      ui.heading.focus();
+    } catch (error) {
+      ui["scan-status"].textContent = report ? "The previous inventory is available to browse." : "";
+      ui["scan-error"].textContent = error.message;
+      ui["scan-error"].hidden = false;
+    } finally {
+      scanBusy = false;
+      updateScanControls();
+    }
+  }
+
+  function canDelete(item, scan) {
+    return Boolean(localToken && scan && scan === liveScan && scanValid && !scanBusy &&
+      selectedProfile() === scan.profile && item.deletion && item.deletionMessage === null);
+  }
+
+  function updateDeleteControls() {
+    const input = ui["delete-confirmation"];
+    const value = input.value;
+    const matches = value === pendingDeletion.item.deletion.confirmation;
+    input.disabled = deleteBusy;
+    ui["delete-close"].disabled = deleteBusy;
+    ui["delete-submit"].disabled = deleteBusy || !matches;
+    ui["delete-submit"].textContent = deleteBusy ? "Sending request…" : "Delete resource";
+    const message = deleteBusy ? "Sending the deletion request to AWS…" :
+      matches ? "Identifier matches." : value ? "Enter the identifier exactly as shown." : "";
+    if (ui["delete-validation"].textContent !== message) ui["delete-validation"].textContent = message;
+  }
+
+  function confirmDeletion(item, scan, onAccepted) {
+    if (deleteBusy || !canDelete(item, scan)) return;
+    pendingDeletion = { item, scan, onAccepted };
+    ui["delete-target"].replaceChildren(detailList([
+      ["AWS account", scan.account],
+      ["AWS profile", profileLabel(scan.profile)],
+      ["ARN", item.arn || "Unavailable"],
+      ["Region", regionLabels.get(item.region) ?? item.region],
+      ["Effect", item.deletion.effect],
+    ]));
+    ui["delete-identifier"].textContent = item.deletion.confirmation;
+    ui["delete-confirmation"].value = "";
+    ui["delete-error"].hidden = true;
+    updateDeleteControls();
+    ui["delete-dialog"].showModal();
+    ui["delete-confirmation"].focus();
+  }
+
+  function closeDeletion() {
+    if (deleteBusy) return;
+    pendingDeletion = null;
+    ui["delete-dialog"].close();
+  }
+
+  async function deleteResource(event) {
+    event.preventDefault();
+    if (deleteBusy || !pendingDeletion || !ui["delete-dialog"].open) return;
+    const { item, scan, onAccepted } = pendingDeletion;
+    const confirmation = ui["delete-confirmation"].value;
+    if (!canDelete(item, scan) || confirmation !== item.deletion.confirmation) return;
+    deleteBusy = true;
+    ui["delete-error"].hidden = true;
+    updateDeleteControls();
+    try {
+      const result = await inventoryRequest("/api/delete", {
+        scan_id: scan.id,
+        resource_id: item.deletion.id,
+        confirmation,
+      });
+      item.deletionMessage = typeof result?.message === "string" ? result.message : "";
+    } catch (error) {
+      ui["delete-error"].textContent = error.message;
+      ui["delete-error"].hidden = false;
+    } finally {
+      deleteBusy = false;
+      updateDeleteControls();
+    }
+    if (item.deletionMessage !== null) {
+      closeDeletion();
+      onAccepted();
+    } else {
+      ui["delete-confirmation"].focus();
+    }
+  }
+
   ui.filters.addEventListener("submit", (event) => event.preventDefault());
   ui.filters.addEventListener("input", () => {
     currentPage = 0;
@@ -274,13 +503,19 @@
   ui.file.addEventListener("change", async () => {
     const file = ui.file.files[0];
     ui.file.value = "";
-    if (!file) return;
+    if (!file || scanBusy || deleteBusy) return;
     const version = ++importVersion;
     try {
       const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-      if (version !== importVersion) return;
+      if (version !== importVersion || deleteBusy) return;
       useReport(parsed);
       ui["import-error"].hidden = true;
+      if (localToken) {
+        if (ui["delete-dialog"].open) closeDeletion();
+        if (ui.details.open) ui.details.close();
+        ui["scan-status"].textContent = "Viewing an imported JSON report.";
+        updateScanControls();
+      }
     } catch (error) {
       if (version !== importVersion) return;
       ui["import-error"].textContent = error instanceof SyntaxError ?
@@ -291,5 +526,25 @@
 
   const embedded = JSON.parse(byId("inventory-data").textContent);
   if (embedded) useReport(embedded);
-  else ui.welcome.hidden = false;
+  else if (!localToken) ui.welcome.hidden = false;
+
+  if (localToken) {
+    ui["local-scan"].hidden = false;
+    ui["aws-profile"].addEventListener("change", () => {
+      ui["scan-error"].hidden = true;
+      ui["scan-status"].textContent = liveScan && selectedProfile() !== liveScan.profile ?
+        "Scan with the selected profile to refresh the inventory." : "";
+      updateScanControls();
+    });
+    ui.scan.addEventListener("click", scanResources);
+    ui["reload-profiles"].addEventListener("click", loadProfiles);
+    ui["delete-close"].addEventListener("click", closeDeletion);
+    ui["delete-dialog"].addEventListener("cancel", (event) => {
+      event.preventDefault();
+      closeDeletion();
+    });
+    ui["delete-confirmation"].addEventListener("input", updateDeleteControls);
+    ui["delete-form"].addEventListener("submit", deleteResource);
+    loadProfiles();
+  }
 })();
