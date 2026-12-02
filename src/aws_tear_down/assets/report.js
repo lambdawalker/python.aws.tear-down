@@ -1,0 +1,295 @@
+(() => {
+  "use strict";
+
+  const PAGE_SIZE = 48;
+  const byId = (id) => document.getElementById(id);
+  const ui = Object.fromEntries([
+    "open-file", "file", "import-error", "welcome", "dashboard", "sample", "account",
+    "resource-count", "type-count", "region-count", "issues", "filters", "search",
+    "type", "region", "sort", "from", "through", "date-state", "result-count",
+    "cards", "card", "empty", "empty-message", "pagination", "previous", "page",
+    "next", "details", "detail-title", "detail-content",
+  ].map((id) => [id, byId(id)]));
+  const number = new Intl.NumberFormat("en");
+  const date = new Intl.DateTimeFormat("en", {
+    day: "numeric", month: "short", year: "numeric", timeZone: "UTC",
+  });
+  const compare = new Intl.Collator("en", { numeric: true, sensitivity: "base" }).compare;
+  const regionLabels = new Map([["@global", "Global"], ["@unknown", "Unknown region"]]);
+
+  // Original, compact line symbols for service families.
+  const glyphs = {
+    compute: ["#bb520e", "M6 6h12v12H6z M9 9h6v6H9z M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"],
+    lambda: ["#b95113", "M5 5h5l7 14h3M12 10l-6 9H3"],
+    storage: ["#427b37", "M5 7.5 7 19h10l2-11.5 M19 7.5c0 1.4-3.1 2.5-7 2.5s-7-1.1-7-2.5S8.1 5 12 5s7 1.1 7 2.5Z"],
+    database: ["#4068ac", "M5 7.5v9c0 1.6 3.1 3 7 3s7-1.4 7-3v-9M19 7.5c0 1.6-3.1 3-7 3s-7-1.4-7-3 3.1-3 7-3 7 1.4 7 3Zm0 4.5c0 1.6-3.1 3-7 3s-7-1.4-7-3"],
+    network: ["#6a50a2", "M12 8v8M5 12h14M8 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0Zm14 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0ZM15 5a3 3 0 1 0-6 0 3 3 0 0 0 6 0Zm0 14a3 3 0 1 0-6 0 3 3 0 0 0 6 0Z"],
+    security: ["#a53e56", "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5zM12 14.5v2"],
+    integration: ["#a24675", "M4 6h16v12H4z M4 7l8 6 8-6"],
+    monitoring: ["#a44871", "M4 5v14h16M7 15l4-5 3 3 5-6"],
+    platform: ["#48688b", "m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5m8 4.5v9"],
+  };
+  const serviceIcons = new Map([
+    ["ec2", "compute"], ["ecs", "compute"], ["eks", "compute"], ["autoscaling", "compute"],
+    ["lambda", "lambda"], ["s3", "storage"], ["s3express", "storage"], ["efs", "storage"],
+    ["fsx", "storage"], ["backup", "storage"], ["dynamodb", "database"], ["rds", "database"],
+    ["neptune", "database"], ["docdb", "database"], ["elasticache", "database"],
+    ["redshift", "database"], ["opensearchservice", "database"], ["es", "database"],
+    ["apigateway", "network"], ["apigatewayv2", "network"], ["route53", "network"],
+    ["cloudfront", "network"], ["elasticloadbalancing", "network"],
+    ["elasticloadbalancingv2", "network"], ["iam", "security"], ["kms", "security"],
+    ["secretsmanager", "security"], ["cognito", "security"], ["acm", "security"],
+    ["certificatemanager", "security"], ["sqs", "integration"], ["sns", "integration"],
+    ["ses", "integration"], ["events", "integration"], ["eventbridge", "integration"],
+    ["logs", "monitoring"], ["cloudwatch", "monitoring"], ["cloudtrail", "monitoring"],
+  ]);
+  const vpcNetwork = /^(vpc|vpcendpoint|subnet|securitygroup|routetable|internetgateway|natgateway|networkinterface|networkacl)$/;
+
+  let report = null;
+  let resources = [];
+  let currentPage = 0;
+  let importVersion = 0;
+
+  function validate(inventory) {
+    if (
+      !inventory || typeof inventory !== "object" ||
+      typeof inventory.account_id !== "string" || !Array.isArray(inventory.resources) ||
+      !inventory.resources.every((item) => item && typeof item.resource_type === "string" &&
+        typeof item.resource_id === "string")
+    ) {
+      throw new Error("Choose a JSON inventory produced by aws-inventory.");
+    }
+    return inventory;
+  }
+
+  function normalize(row) {
+    const type = row.resource_type;
+    const kind = type.toLowerCase().replace(/[-_]/g, "");
+    const [service, subtype] = kind.startsWith("aws::") ?
+      kind.slice(5).split("::") : kind.split(":");
+    const icon = service === "ec2" && vpcNetwork.test(subtype) ?
+      "network" : serviceIcons.get(service) ?? "platform";
+    const bucket = kind === "aws::s3::bucket" || kind === "s3:bucket";
+    const region = row.region || (bucket ? "@unknown" : "@global");
+    const arn = typeof row.arn === "string" ? row.arn : "";
+    const path = row.resource_id.startsWith("arn:") ?
+      row.resource_id.split(":").slice(5).join(":") : row.resource_id;
+    const name = (typeof row.name === "string" && row.name.trim()) ||
+      path.split("/").filter(Boolean).pop() || row.resource_id;
+    const timestamp = typeof row.created_at === "string" &&
+      /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(row.created_at) ? Date.parse(row.created_at) : NaN;
+    const created = Number.isFinite(timestamp) ? new Date(timestamp) : null;
+    return {
+      arn, icon, name, region, type, created,
+      day: created ? created.toISOString().slice(0, 10) : "",
+      id: row.resource_id,
+      sources: Array.isArray(row.sources) ? row.sources.filter((source) => typeof source === "string") : [],
+      searchable: [name, type, row.resource_id, arn, regionLabels.get(region) ?? region].join(" ").toLowerCase(),
+    };
+  }
+
+  function setOptions(select, values, label = (value) => value) {
+    select.replaceChildren(select.options[0]);
+    for (const value of [...new Set(values)].sort((a, b) => compare(label(a), label(b)))) {
+      select.add(new Option(label(value), value));
+    }
+  }
+
+  function useReport(inventory) {
+    report = validate(inventory);
+    resources = report.resources.map(normalize);
+    const types = resources.map((item) => item.type);
+    setOptions(ui.type, types);
+    setOptions(ui.region, resources.map((item) => item.region), (region) => regionLabels.get(region) ?? region);
+    ui.account.textContent = report.account_id;
+    ui.sample.hidden = report.demo !== true;
+    ui["resource-count"].textContent = number.format(resources.length);
+    ui["type-count"].textContent = number.format(new Set(types).size);
+    ui["region-count"].textContent = number.format(
+      Array.isArray(report.regions) ? new Set(report.regions).size :
+        new Set(resources.map((item) => item.region).filter((region) => !regionLabels.has(region))).size,
+    );
+    const issues = Array.isArray(report.issues) ? report.issues.length : 0;
+    const partial = report.partial === true || issues > 0;
+    ui.issues.classList.toggle("partial", partial);
+    ui.issues.textContent = issues ? number.format(issues) + (issues === 1 ? " issue" : " issues") :
+      partial ? "Partial scan" : "No reported issues";
+    ui.welcome.hidden = true;
+    ui.dashboard.hidden = false;
+    ui.filters.reset();
+    currentPage = 0;
+    render();
+  }
+
+  function sortItems(a, b) {
+    const sort = ui.sort.value;
+    let order = 0;
+    if (sort === "newest" || sort === "oldest") {
+      if ((a.created === null) !== (b.created === null)) return a.created === null ? 1 : -1;
+      if (a.created && b.created) order = (a.created - b.created) * (sort === "newest" ? -1 : 1);
+    } else if (sort === "type-asc" || sort === "type-desc") {
+      order = compare(a.type, b.type) * (sort === "type-desc" ? -1 : 1);
+    } else if (sort === "region") {
+      order = compare(regionLabels.get(a.region) ?? a.region, regionLabels.get(b.region) ?? b.region);
+    }
+    return order || compare(a.name, b.name) || compare(a.type, b.type) || compare(a.id, b.id);
+  }
+
+  function render() {
+    if (!report) return;
+    const terms = ui.search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const minDay = ui.from.value;
+    const maxDay = ui.through.value;
+    const dateState = ui["date-state"].value;
+    const reversed = minDay && maxDay && minDay > maxDay;
+    const matches = reversed ? [] : resources.filter((item) =>
+      (!ui.type.value || item.type === ui.type.value) &&
+      (!ui.region.value || item.region === ui.region.value) &&
+      (!dateState || (dateState === "known") === Boolean(item.created)) &&
+      (!minDay || (item.day && item.day >= minDay)) &&
+      (!maxDay || (item.day && item.day <= maxDay)) &&
+      terms.every((term) => item.searchable.includes(term))
+    ).sort(sortItems);
+    const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
+    currentPage = Math.min(currentPage, pages - 1);
+    const start = currentPage * PAGE_SIZE;
+    const end = Math.min(start + PAGE_SIZE, matches.length);
+    ui.cards.replaceChildren(...matches.slice(start, end).map(makeCard));
+    ui.empty.hidden = matches.length !== 0;
+    ui["empty-message"].textContent = reversed ? "The start date must be on or before the end date." :
+      resources.length ? "Change the filters to see more resources." : "This inventory contains no resources.";
+    ui["result-count"].textContent = matches.length ?
+      "Showing " + number.format(start + 1) + "–" + number.format(end) + " of " + number.format(matches.length) :
+      "0 results";
+    ui.pagination.hidden = pages === 1;
+    ui.previous.disabled = currentPage === 0;
+    ui.next.disabled = currentPage === pages - 1;
+    ui.page.textContent = "Page " + (currentPage + 1) + " of " + pages;
+  }
+
+  function iconFor(container, key) {
+    const [color, path] = glyphs[key];
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    const strokes = document.createElementNS(svg.namespaceURI, "path");
+    strokes.setAttribute("d", path);
+    strokes.setAttribute("fill", "none");
+    strokes.setAttribute("stroke", "currentColor");
+    strokes.setAttribute("stroke-width", "1.6");
+    strokes.setAttribute("stroke-linecap", "round");
+    strokes.setAttribute("stroke-linejoin", "round");
+    svg.append(strokes);
+    container.style.setProperty("--service", color);
+    container.append(svg);
+  }
+
+  function makeCard(item) {
+    const card = ui.card.content.firstElementChild.cloneNode(true);
+    const name = card.querySelector(".card-name");
+    const created = card.querySelector(".card-date");
+    name.textContent = item.name;
+    name.title = item.name;
+    card.querySelector(".card-type").textContent = item.type;
+    card.querySelector(".card-region").textContent = regionLabels.get(item.region) ?? item.region;
+    created.textContent = item.created ? date.format(item.created) : "Unknown date";
+    if (item.created) created.dateTime = item.created.toISOString();
+    else created.classList.add("unknown");
+    iconFor(card.querySelector(".service-icon"), item.icon);
+    card.addEventListener("click", () => openResource(item));
+    return card;
+  }
+
+  function showDetails(title, body) {
+    ui["detail-title"].textContent = title;
+    ui["detail-content"].replaceChildren(body);
+    ui.details.showModal();
+  }
+
+  function openResource(item) {
+    const details = document.createElement("dl");
+    details.className = "detail-list";
+    for (const [label, value] of [
+      ["Resource type", item.type],
+      ["Region", regionLabels.get(item.region) ?? item.region],
+      ["Created (UTC)", item.created ? item.created.toISOString() : "Unknown"],
+      ["Resource ID", item.id],
+      ["ARN", item.arn],
+      ["Sources", item.sources.join(", ")],
+    ]) {
+      if (!value) continue;
+      const term = document.createElement("dt");
+      const description = document.createElement("dd");
+      term.textContent = label;
+      description.textContent = value;
+      details.append(term, description);
+    }
+    showDetails(item.name, details);
+  }
+
+  function openCoverage() {
+    const issues = Array.isArray(report.issues) ? report.issues.filter((issue) => issue && typeof issue === "object") : [];
+    if (!issues.length) {
+      const message = document.createElement("p");
+      message.textContent = report.partial ? "This partial inventory has no issue details." :
+        "No issues were reported by the selected collectors.";
+      showDetails("Scan coverage", message);
+      return;
+    }
+    const list = document.createElement("ul");
+    list.className = "issues";
+    for (const issue of issues) {
+      const item = document.createElement("li");
+      const code = document.createElement("strong");
+      const scope = document.createElement("p");
+      const message = document.createElement("p");
+      code.textContent = issue.code || "Scan issue";
+      scope.className = "issue-meta";
+      scope.textContent = [issue.source, issue.region, issue.operation].filter(Boolean).join(" · ");
+      message.textContent = issue.message || "";
+      item.append(code, scope, message);
+      list.append(item);
+    }
+    showDetails("Coverage issues", list);
+  }
+
+  ui.filters.addEventListener("submit", (event) => event.preventDefault());
+  ui.filters.addEventListener("input", () => {
+    currentPage = 0;
+    render();
+  });
+  ui.filters.addEventListener("reset", () => {
+    currentPage = 0;
+    requestAnimationFrame(render);
+  });
+  ui.previous.addEventListener("click", () => {
+    currentPage -= 1;
+    render();
+  });
+  ui.next.addEventListener("click", () => {
+    currentPage += 1;
+    render();
+  });
+  ui.issues.addEventListener("click", openCoverage);
+  ui["open-file"].addEventListener("click", () => ui.file.click());
+  ui.file.addEventListener("change", async () => {
+    const file = ui.file.files[0];
+    ui.file.value = "";
+    if (!file) return;
+    const version = ++importVersion;
+    try {
+      const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+      if (version !== importVersion) return;
+      useReport(parsed);
+      ui["import-error"].hidden = true;
+    } catch (error) {
+      if (version !== importVersion) return;
+      ui["import-error"].textContent = error instanceof SyntaxError ?
+        "This file could not be read as JSON." : error.message;
+      ui["import-error"].hidden = false;
+    }
+  });
+
+  const embedded = JSON.parse(byId("inventory-data").textContent);
+  if (embedded) useReport(embedded);
+  else ui.welcome.hidden = false;
+})();

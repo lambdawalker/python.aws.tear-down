@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AWS Inventory</title>
+  <style>__INVENTORY_CSS__</style>
+</head>
+<body>
+  <header class="app-bar">
+    <div class="shell app-bar-content">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="m16 5 10 5.7v10.6L16 27 6 21.3V10.7L16 5Z" stroke="currentColor" stroke-width="1.6"/>
+          <path d="m6 10.7 10 5.8 10-5.8M16 16.5V27m-5-13.4 10-5.8" stroke="currentColor" stroke-width="1.6"/>
+        </svg>
+        <span>AWS Inventory</span>
+      </div>
+      <button id="open-file" class="button primary" type="button">
+        <svg aria-hidden="true" viewBox="0 0 20 20" fill="none">
+          <path d="M3 5.5h5l1.5 1.7H17v7.4a1.4 1.4 0 0 1-1.4 1.4H4.4A1.4 1.4 0 0 1 3 14.6V5.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+        </svg>
+        Open JSON
+      </button>
+      <input id="file" type="file" accept=".json,application/json" hidden>
+    </div>
+  </header>
+
+  <main class="shell main">
+    <p id="import-error" class="notice" role="alert" hidden></p>
+    <section id="welcome" class="empty welcome" hidden>
+      <h1>Resource inventory</h1>
+      <p>Open a JSON report from <code>aws-inventory</code> to browse your AWS resources.</p>
+    </section>
+    <section id="dashboard" aria-labelledby="heading" hidden>
+      <div class="page-heading">
+        <div>
+          <div class="heading-line">
+            <h1 id="heading">Resource inventory</h1>
+            <span id="sample" class="badge sample" hidden>Sample data</span>
+          </div>
+          <p class="account">AWS account <code id="account"></code></p>
+        </div>
+      </div>
+
+      <dl class="metrics">
+        <div class="metric"><dt>Resources</dt><dd id="resource-count">0</dd></div>
+        <div class="metric"><dt>Resource types</dt><dd id="type-count">0</dd></div>
+        <div class="metric"><dt>Regions scanned</dt><dd id="region-count">0</dd></div>
+        <div class="metric coverage">
+          <dt>Coverage</dt>
+          <dd><button type="button" id="issues" class="status" aria-haspopup="dialog"></button></dd>
+        </div>
+      </dl>
+
+      <form class="filters" id="filters" aria-label="Filter resources">
+        <div class="filter-heading">
+          <h2>Filters</h2>
+          <button id="clear" class="button quiet" type="reset">Reset filters</button>
+        </div>
+        <div class="filter-grid">
+          <label class="field search-field">
+            <span>Search</span>
+            <span class="search">
+              <svg aria-hidden="true" viewBox="0 0 20 20" fill="none">
+                <circle cx="8.5" cy="8.5" r="4.8" stroke="currentColor" stroke-width="1.5"/>
+                <path d="m12.2 12.2 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+              <input id="search" type="search" placeholder="Name, ID, ARN, or type">
+            </span>
+          </label>
+          <label class="field"><span>Resource type</span><select id="type"><option value="">All types</option></select></label>
+          <label class="field"><span>Region</span><select id="region"><option value="">All regions</option></select></label>
+          <label class="field"><span>Sort by</span>
+            <select id="sort">
+              <option value="newest">Creation date · newest</option>
+              <option value="oldest">Creation date · oldest</option>
+              <option value="type-asc">Type · A to Z</option>
+              <option value="type-desc">Type · Z to A</option>
+              <option value="name">Name · A to Z</option>
+              <option value="region">Region · A to Z</option>
+            </select>
+          </label>
+          <label class="field date-field"><span>Created from (UTC)</span><input type="date" id="from"></label>
+          <label class="field date-field"><span>Created through (UTC)</span><input type="date" id="through"></label>
+          <label class="field date-field"><span>Creation date</span>
+            <select id="date-state">
+              <option value="">Any date</option>
+              <option value="known">Known date</option>
+              <option value="unknown">Unknown date</option>
+            </select>
+          </label>
+        </div>
+      </form>
+
+      <section class="results" aria-labelledby="results-heading">
+        <div class="results-heading">
+          <h2 id="results-heading">Resources</h2>
+          <p id="result-count" role="status"></p>
+        </div>
+        <div id="cards" class="cards"></div>
+        <div id="empty" class="empty" hidden>
+          <h3>No matching resources</h3>
+          <p id="empty-message">Change the filters to see more resources.</p>
+        </div>
+        <nav id="pagination" class="pagination" aria-label="Resource pages" hidden>
+          <button class="button" id="previous" type="button">Previous</button>
+          <span id="page"></span>
+          <button class="button" id="next" type="button">Next</button>
+        </nav>
+      </section>
+    </section>
+  </main>
+
+  <template id="card">
+    <button type="button" class="card" aria-haspopup="dialog">
+      <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong></span>
+      <span class="card-type"></span>
+      <span class="card-meta"><span class="badge card-region"></span><time class="card-date"></time></span>
+    </button>
+  </template>
+  <dialog id="details" aria-labelledby="detail-title">
+    <div class="dialog-header">
+      <h2 id="detail-title"></h2>
+      <form method="dialog"><button type="submit" class="button">Close</button></form>
+    </div>
+    <div id="detail-content" class="dialog-content"></div>
+  </dialog>
+
+  <script id="inventory-data" type="application/json">__INVENTORY_DATA__</script>
+  <script>__INVENTORY_JS__</script>
+</body>
+</html>

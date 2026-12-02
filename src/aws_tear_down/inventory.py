@@ -147,6 +147,7 @@ def _combine(left: Resource, right: Resource) -> Resource:
         arn=preferred.arn or other.arn,
         region=preferred.region or other.region,
         sources=tuple(sorted(set(left.sources) | set(right.sources))),
+        created_at=preferred.created_at or other.created_at,
     )
 
 

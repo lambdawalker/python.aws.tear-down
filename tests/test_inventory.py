@@ -7,7 +7,7 @@ from botocore.stub import Stubber
 
 from aws_tear_down import InventoryError, Resource, list_resources
 from aws_tear_down._scan import Job
-from aws_tear_down.inventory import _native
+from aws_tear_down.inventory import _config, _native
 
 ACCOUNT = "123456789012"
 REGION = "us-east-1"
@@ -155,6 +155,51 @@ def test_combines_sources_and_preserves_partial_pages(aws, monkeypatch):
         "AccessDeniedException",
     }
     assert json.loads(json.dumps(result.to_dict()))["partial"] is True
+
+
+def test_merging_inventory_sources_retains_a_known_creation_time(aws, monkeypatch):
+    session, _ = aws
+    created_at = "2024-01-01T00:00:00Z"
+
+    def native(_session):
+        yield Resource(
+            ACCOUNT,
+            "AWS::S3::Bucket",
+            "example-bucket",
+            REGION,
+            BUCKET,
+            "Native name",
+            ("native",),
+        )
+
+    def config(_session):
+        yield Resource(
+            ACCOUNT,
+            "AWS::S3::Bucket",
+            "example-bucket",
+            REGION,
+            BUCKET,
+            "Config name",
+            ("config",),
+            created_at,
+        )
+
+    monkeypatch.setattr(
+        _native, "jobs", lambda *args: (Job("native", None, "ListBuckets", native),)
+    )
+    monkeypatch.setattr(
+        _config,
+        "jobs",
+        lambda *args: (Job("config", REGION, "SelectResourceConfig", config),),
+    )
+    result = list_resources(
+        session=session, sources=("native", "config"), regions=(REGION,)
+    )
+
+    assert len(result.resources) == 1
+    assert result.resources[0].name == "Native name"
+    assert result.resources[0].sources == ("config", "native")
+    assert result.to_dict()["resources"][0]["created_at"] == created_at
 
 
 def test_opt_in_cloud_control_pagination(aws):
