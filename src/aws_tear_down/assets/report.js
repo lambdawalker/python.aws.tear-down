@@ -5,14 +5,18 @@
   const byId = (id) => document.getElementById(id);
   const localToken = document.querySelector('meta[name="aws-inventory-token"]');
   const ui = Object.fromEntries([
-    "open-file", "file", "import-error", "welcome", "dashboard", "heading", "sample", "account",
+    "open-file", "file", "import-error", "welcome", "welcome-message", "dashboard", "heading", "sample", "account",
+    "header-account", "header-account-id",
     "resource-count", "type-count", "region-count", "issues", "filters", "search",
-    "type", "region", "sort", "from", "through", "date-state", "result-count", "results-heading",
-    "selection", "selection-count", "select-page", "clear-selection", "delete-selection", "delete-results",
+    "sort", "from", "through", "date-state", "dates-toggle", "dates-active", "date-filters",
+    "region-search", "region-options", "region-active", "region-clear",
+    "type-search", "type-options", "type-active", "type-clear",
+    "result-count", "results-heading", "view-table", "view-grid",
+    "selection", "selected-total", "select-page", "select-page-all", "clear-selection", "delete-selection", "delete-results",
     "delete-results-title", "delete-results-summary", "delete-results-list", "dismiss-delete-results", "rescan-delete-results",
-    "cards", "card", "empty", "empty-message", "pagination", "previous", "page",
+    "cards", "card", "table-wrap", "table-body", "row", "empty", "empty-message", "pagination", "previous", "page",
     "next", "details", "detail-title", "detail-content", "resource-actions",
-    "local-scan", "scan-controls", "aws-profile", "scan", "reload-profiles", "scan-status",
+    "local-scan", "scan-controls", "aws-profile", "scan", "scan-label", "reload-profiles", "scan-status",
     "check-delete-permissions", "permission-status",
     "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-title", "delete-close", "delete-form",
     "delete-target", "delete-identifier", "delete-confirmation", "delete-confirmation-label", "delete-validation",
@@ -60,10 +64,22 @@
     ["logs", "monitoring"], ["cloudwatch", "monitoring"], ["cloudtrail", "monitoring"],
   ]);
   const vpcNetwork = /^(vpc|vpcendpoint|subnet|securitygroup|routetable|internetgateway|natgateway|networkinterface|networkacl)$/;
+  const typeLabels = new Map([
+    ["AWS::Logs::LogGroup", "Log group"], ["AWS::IAM::Role", "IAM role"],
+    ["AWS::S3::Bucket", "S3 bucket"], ["AWS::ApiGateway::RestApi", "API Gateway"],
+    ["AWS::Lambda::Function", "Lambda function"], ["AWS::EC2::SecurityGroup", "Security group"],
+    ["AWS::DynamoDB::Table", "DynamoDB table"], ["AWS::SNS::Topic", "SNS topic"],
+    ["AWS::SQS::Queue", "SQS queue"], ["AWS::Events::Rule", "EventBridge rule"],
+  ]);
+  const facets = {
+    region: { selected: new Set(), options: [] },
+    type: { selected: new Set(), options: [] },
+  };
 
   let report = null;
   let resources = [];
-  let visibleCards = [];
+  let visibleResources = [];
+  let view = "table";
   const selection = new Set();
   let currentPage = 0;
   let importVersion = 0;
@@ -116,21 +132,71 @@
     };
   }
 
-  function setOptions(select, values, label = (value) => value) {
-    select.replaceChildren(select.options[0]);
-    for (const value of [...new Set(values)].sort((a, b) => compare(label(a), label(b)))) {
-      select.add(new Option(label(value), value));
-    }
+  function typeLabel(type) {
+    const [provider, service, kind] = type.split("::");
+    if (provider !== "AWS" || !service || !kind) return type;
+    const words = kind.replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2").replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+    return typeLabels.get(type) ?? `${service} ${words}`;
   }
 
-  function setRegionOptions() {
-    const counts = new Map();
-    for (const { region } of resources) counts.set(region, (counts.get(region) ?? 0) + 1);
-    setOptions(ui.region, counts.keys(), regionLabel);
-    ui.region.options[0].textContent = `All regions (${number.format(resources.length)})`;
-    for (const option of Array.from(ui.region.options).slice(1)) {
-      option.textContent = `${regionLabel(option.value)} (${number.format(counts.get(option.value))})`;
+  function buildFacet(kind, labelFor) {
+    const facet = facets[kind];
+    const entries = new Map();
+    for (const item of resources) {
+      const value = item[kind];
+      if (!entries.has(value)) entries.set(value, { value, label: labelFor(value), count: 0, icon: item.icon });
+      entries.get(value).count += 1;
     }
+    const sorted = [...entries.values()].sort((a, b) => b.count - a.count || compare(a.label, b.label));
+    facet.options = sorted.map(({ value, label, count, icon }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "facet-option";
+      button.title = kind === "type" ? value : label;
+      button.setAttribute("aria-label", `${label} (${number.format(count)})`);
+      if (kind === "type") {
+        const symbol = document.createElement("span");
+        symbol.className = "service-icon";
+        symbol.setAttribute("aria-hidden", "true");
+        iconFor(symbol, icon);
+        button.append(symbol);
+      }
+      const text = document.createElement("span");
+      text.className = "facet-option-label";
+      text.textContent = label;
+      const total = document.createElement("span");
+      total.className = "facet-option-count";
+      total.textContent = number.format(count);
+      button.append(text, total);
+      button.addEventListener("click", () => {
+        if (facet.selected.has(value)) facet.selected.delete(value);
+        else facet.selected.add(value);
+        updateFacet(kind);
+        currentPage = 0;
+        render();
+      });
+      return { button, value, searchable: `${label} ${value}`.toLowerCase() };
+    });
+    facet.empty = document.createElement("p");
+    facet.empty.className = "facet-empty";
+    facet.empty.textContent = kind === "region" ? "No matching regions" : "No matching resource types";
+    ui[`${kind}-options`].replaceChildren(...facet.options.map(({ button }) => button), facet.empty);
+  }
+
+  function updateFacet(kind) {
+    const { selected, options, empty } = facets[kind];
+    const query = ui[`${kind}-search`].value.trim().toLowerCase();
+    let hasMatch = false;
+    for (const { button, value, searchable } of options) {
+      button.hidden = !searchable.includes(query);
+      button.setAttribute("aria-pressed", String(selected.has(value)));
+      hasMatch ||= !button.hidden;
+    }
+    if (empty) empty.hidden = hasMatch;
+    const badge = ui[`${kind}-active`];
+    badge.hidden = selected.size === 0;
+    badge.textContent = `${number.format(selected.size)} active`;
+    ui[`${kind}-clear`].disabled = selected.size === 0;
   }
 
   function useReport(inventory, scan = null) {
@@ -144,15 +210,16 @@
     ui["permission-status"].textContent = "";
     ui["delete-results"].hidden = true;
     ui["delete-results-list"].replaceChildren();
-    const types = resources.map((item) => item.type);
-    setOptions(ui.type, types);
-    setRegionOptions();
+    buildFacet("region", regionLabel);
+    buildFacet("type", typeLabel);
     ui.account.textContent = report.account_id;
+    ui["header-account-id"].textContent = report.account_id;
+    ui["header-account"].hidden = false;
     ui["scan-context"].hidden = !liveScan;
     ui["scan-profile"].textContent = liveScan ? profileLabel(liveScan.profile) : "";
     ui.sample.hidden = report.demo !== true;
     ui["resource-count"].textContent = number.format(resources.length);
-    ui["type-count"].textContent = number.format(new Set(types).size);
+    ui["type-count"].textContent = number.format(facets.type.options.length);
     ui["region-count"].textContent = number.format(
       Array.isArray(report.regions) ? new Set(report.regions).size :
         new Set(resources.map((item) => item.region).filter((region) => !regionLabels.has(region))).size,
@@ -165,7 +232,6 @@
     ui.welcome.hidden = true;
     ui.dashboard.hidden = false;
     ui.filters.reset();
-    currentPage = 0;
     render();
   }
 
@@ -196,12 +262,15 @@
     const minDay = ui.from.value;
     const maxDay = ui.through.value;
     const dateState = ui["date-state"].value;
+    const dateCount = [minDay, maxDay, dateState].filter(Boolean).length;
+    ui["dates-active"].hidden = dateCount === 0;
+    ui["dates-active"].textContent = number.format(dateCount);
     const sort = ui.sort.value;
     const active = canUseScan(liveScan);
     const reversed = minDay && maxDay && minDay > maxDay;
     const matches = reversed ? [] : resources.filter((item) =>
-      (!ui.type.value || item.type === ui.type.value) &&
-      (!ui.region.value || item.region === ui.region.value) &&
+      (!facets.type.selected.size || facets.type.selected.has(item.type)) &&
+      (!facets.region.selected.size || facets.region.selected.has(item.region)) &&
       (!dateState || (dateState === "known") === Boolean(item.created)) &&
       (!minDay || (item.day && item.day >= minDay)) &&
       (!maxDay || (item.day && item.day <= maxDay)) &&
@@ -211,19 +280,40 @@
     currentPage = Math.min(currentPage, pages - 1);
     const start = currentPage * PAGE_SIZE;
     const end = Math.min(start + PAGE_SIZE, matches.length);
-    visibleCards = matches.slice(start, end).map(makeCard);
-    ui.cards.replaceChildren(...visibleCards.map(({ element }) => element));
+    const table = view === "table";
+    ui["table-wrap"].hidden = !table || matches.length === 0;
+    ui.cards.hidden = table || matches.length === 0;
+    visibleResources = matches.slice(start, end).map((item) => makeResource(item, table));
+    const container = table ? ui["table-body"] : ui.cards;
+    container.replaceChildren(...visibleResources.map(({ element }) => element));
     updateSelectionControls();
     ui.empty.hidden = matches.length !== 0;
     ui["empty-message"].textContent = reversed ? "The start date must be on or before the end date." :
       resources.length ? "Change the filters to see more resources." : "This inventory contains no resources.";
-    ui["result-count"].textContent = matches.length ?
-      "Showing " + number.format(start + 1) + "–" + number.format(end) + " of " + number.format(matches.length) :
+    const shown = matches.length ?
+      `Showing ${number.format(start + 1)}–${number.format(end)} of ${number.format(matches.length)}` :
       "0 results";
+    ui["result-count"].textContent = matches.length === resources.length ?
+      shown : `${shown} · ${number.format(resources.length)} total`;
     ui.pagination.hidden = pages === 1;
     ui.previous.disabled = currentPage === 0;
     ui.next.disabled = currentPage === pages - 1;
     ui.page.textContent = "Page " + (currentPage + 1) + " of " + pages;
+  }
+
+  function setView(next) {
+    if (view === next) return;
+    const previous = view === "table" ? ui["table-body"] : ui.cards;
+    previous.replaceChildren();
+    view = next;
+    ui["view-table"].setAttribute("aria-pressed", String(next === "table"));
+    ui["view-grid"].setAttribute("aria-pressed", String(next === "grid"));
+    render();
+  }
+
+  function toggleDates(expanded) {
+    ui["date-filters"].hidden = !expanded;
+    ui["dates-toggle"].setAttribute("aria-expanded", String(expanded));
   }
 
   function iconFor(container, key) {
@@ -242,30 +332,53 @@
     container.append(svg);
   }
 
-  function makeCard(item) {
-    const element = ui.card.content.firstElementChild.cloneNode(true);
-    const card = element.querySelector(".card");
-    const info = element.querySelector(".card-info");
-    const badge = card.querySelector(".card-deletion-status");
-    const name = card.querySelector(".card-name");
-    const created = card.querySelector(".card-date");
+  function makeResource(item, row) {
+    const prefix = row ? "row" : "card";
+    const element = ui[prefix].content.firstElementChild.cloneNode(true);
+    const control = element.querySelector(row ? ".row-select" : ".card");
+    const info = element.querySelector(`.${prefix}-info`);
+    const badge = element.querySelector(`.${prefix}-deletion-status`);
+    const name = element.querySelector(`.${prefix}-name`);
+    const created = element.querySelector(`.${prefix}-date`);
     name.textContent = item.name;
     name.title = item.name;
-    card.querySelector(".card-type").textContent = item.type;
-    card.querySelector(".card-region").textContent = regionLabel(item.region);
+    element.querySelector(`.${prefix}-type`).textContent = item.type;
+    element.querySelector(`.${prefix}-region`).textContent = regionLabel(item.region);
     created.textContent = item.created ? date.format(item.created) : "Unknown date";
     if (item.created) created.dateTime = item.created.toISOString();
     else created.classList.add("unknown");
-    iconFor(card.querySelector(".service-icon"), item.icon);
-    card.addEventListener("click", () => {
-      if (deleteBusy || !canDelete(item, liveScan)) return;
-      if (selection.has(item)) selection.delete(item);
-      else selection.add(item);
-      updateSelectionControls();
-    });
+    iconFor(element.querySelector(".service-icon"), item.icon);
+    if (row) {
+      control.setAttribute("aria-label", `Select ${item.name}`);
+      control.addEventListener("change", () => toggleSelection(item));
+      element.addEventListener("click", (event) => {
+        if (!event.target.closest("button, input, label") && !window.getSelection()?.toString()) {
+          toggleSelection(item);
+        }
+      });
+    } else {
+      control.addEventListener("click", () => toggleSelection(item));
+    }
     info.setAttribute("aria-label", `Info for ${item.name}`);
     info.addEventListener("click", () => openResource(item));
-    return { item, element, card, badge };
+    return { item, element, control, badge, row };
+  }
+
+  function toggleSelection(item) {
+    if (deleteBusy || !canDelete(item, liveScan)) return;
+    if (selection.has(item)) selection.delete(item);
+    else selection.add(item);
+    updateSelectionControls();
+  }
+
+  function selectPage(checked) {
+    if (deleteBusy || permissionBusy || !canUseScan(liveScan)) return;
+    for (const { item } of visibleResources) {
+      if (!deletionAvailable(item)) continue;
+      if (checked) selection.add(item);
+      else selection.delete(item);
+    }
+    updateSelectionControls();
   }
 
   function showDetails(title, ...body) {
@@ -329,7 +442,7 @@
       if (selectedProfile() === scan.profile) {
         scanResources();
       } else {
-        ui["scan-status"].textContent = `Choose ${profileLabel(scan.profile)} to rescan this inventory.`;
+        setScanStatus(`Choose ${profileLabel(scan.profile)} to rescan this inventory.`);
         ui["aws-profile"].focus();
       }
     });
@@ -402,13 +515,18 @@
     return option.value || null;
   }
 
+  function setScanStatus(message, state = "") {
+    ui["scan-status"].textContent = message;
+    ui["scan-status"].dataset.state = state;
+  }
+
   function updateScanControls() {
     const profile = selectedProfile();
     const rescan = liveScan && liveScan.profile === profile;
     const busy = scanBusy || deleteBusy || permissionBusy;
     ui["aws-profile"].disabled = busy || !profilesReady;
     ui.scan.disabled = busy || !profilesReady || profile === undefined;
-    ui.scan.textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
+    ui["scan-label"].textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
     ui["open-file"].disabled = busy;
     ui["rescan-delete-results"].disabled = busy || !profilesReady || !rescan;
     ui["scan-controls"].setAttribute("aria-busy", String(scanBusy || permissionBusy));
@@ -422,7 +540,7 @@
   }
 
   async function loadProfiles() {
-    ui["scan-status"].textContent = "Loading AWS profiles…";
+    setScanStatus("Loading AWS profiles…");
     ui["scan-error"].hidden = true;
     ui["reload-profiles"].hidden = true;
     try {
@@ -440,7 +558,7 @@
       ui["scan-error"].hidden = false;
       ui["reload-profiles"].hidden = false;
     } finally {
-      ui["scan-status"].textContent = "";
+      setScanStatus("");
       updateScanControls();
     }
   }
@@ -455,7 +573,7 @@
     ui["permission-status"].textContent = "";
     ui["import-error"].hidden = true;
     ui["scan-error"].hidden = true;
-    ui["scan-status"].textContent = `Scanning with ${profileLabel(profile)}…`;
+    setScanStatus(`Scanning with ${profileLabel(profile)}…`);
     updateScanControls();
     try {
       const inventory = await inventoryRequest("/api/scan", { profile });
@@ -463,10 +581,10 @@
         throw new Error("The server did not return a scan for the selected AWS profile.");
       }
       useReport(inventory, { id: inventory.scan_id, profile: inventory.profile, account: inventory.account_id });
-      ui["scan-status"].textContent = "Scan finished.";
+      setScanStatus("Scan finished", "success");
       ui.heading.focus();
     } catch (error) {
-      ui["scan-status"].textContent = report ? "The previous inventory is available to browse." : "";
+      setScanStatus(report ? "The previous inventory is available to browse." : "");
       ui["scan-error"].textContent = error.message;
       ui["scan-error"].hidden = false;
     } finally {
@@ -549,21 +667,34 @@
   function updateSelectionControls() {
     const active = canUseScan(liveScan);
     const busy = deleteBusy || permissionBusy;
-    let pageHasUnselected = false;
-    for (const { item, card, badge } of visibleCards) {
+    let pageSelectable = 0;
+    let pageSelected = 0;
+    for (const { item, element, control, badge, row } of visibleResources) {
       const selectable = active && deletionAvailable(item);
-      const selected = selection.has(item);
-      card.disabled = !selectable || busy;
-      if (selectable) card.setAttribute("aria-pressed", String(selected));
-      else card.removeAttribute("aria-pressed");
-      badge.hidden = !active && item.deletionResult === null;
+      const selected = selectable && selection.has(item);
+      control.disabled = !selectable || busy;
+      if (row) {
+        control.checked = selected;
+        element.dataset.selected = String(selected);
+        element.dataset.selectable = String(selectable && !busy);
+      } else if (selectable) {
+        control.setAttribute("aria-pressed", String(selected));
+      } else {
+        control.removeAttribute("aria-pressed");
+      }
+      badge.hidden = item.deletionResult === null && (!active || (row && item.permission === null));
       badge.textContent = deletionAvailabilityLabel(item, active);
       badge.dataset.state = item.deletionResult !== null ? "result" : item.permission ?? "";
-      if (selectable && !selected) pageHasUnselected = true;
+      if (selectable) pageSelectable += 1;
+      if (selected) pageSelected += 1;
     }
+    const all = ui["select-page-all"];
+    all.disabled = busy || pageSelectable === 0;
+    all.checked = pageSelectable > 0 && pageSelected === pageSelectable;
+    all.indeterminate = pageSelected > 0 && pageSelected < pageSelectable;
     ui.selection.hidden = !active || !resources.some(deletionAvailable);
-    ui["selection-count"].textContent = `${number.format(selection.size)} selected`;
-    ui["select-page"].disabled = busy || !pageHasUnselected;
+    ui["selected-total"].textContent = number.format(selection.size);
+    ui["select-page"].disabled = busy || pageSelected === pageSelectable;
     ui["clear-selection"].disabled = busy || selection.size === 0;
     ui["delete-selection"].disabled = busy || selection.size === 0;
   }
@@ -744,8 +875,8 @@
         event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || ui.details.open || ui["delete-dialog"].open) return;
     const target = event.target;
     if (target instanceof Element && (target.isContentEditable ||
-        target.closest('input, textarea, select, [role="textbox"]'))) return;
-    const focused = visibleCards.find(({ card }) => card === target);
+        target.closest('input:not([type="checkbox"]), textarea, select, [role="textbox"]'))) return;
+    const focused = visibleResources.find(({ control }) => control === target);
     const items = selection.size ? [...selection] : focused ? [focused.item] : [];
     if (confirmDeletion(items, liveScan)) event.preventDefault();
   }
@@ -756,9 +887,27 @@
     render();
   });
   ui.filters.addEventListener("reset", () => {
+    for (const kind of ["region", "type"]) {
+      facets[kind].selected.clear();
+      ui[`${kind}-search`].value = "";
+      updateFacet(kind);
+    }
+    toggleDates(false);
     currentPage = 0;
     requestAnimationFrame(render);
   });
+  for (const kind of ["region", "type"]) {
+    ui[`${kind}-search`].addEventListener("input", () => updateFacet(kind));
+    ui[`${kind}-clear`].addEventListener("click", () => {
+      facets[kind].selected.clear();
+      updateFacet(kind);
+      currentPage = 0;
+      render();
+    });
+  }
+  ui["dates-toggle"].addEventListener("click", () => toggleDates(ui["date-filters"].hidden));
+  ui["view-table"].addEventListener("click", () => setView("table"));
+  ui["view-grid"].addEventListener("click", () => setView("grid"));
   ui.previous.addEventListener("click", () => {
     currentPage -= 1;
     render();
@@ -782,7 +931,7 @@
       if (localToken) {
         if (ui["delete-dialog"].open) closeDeletion();
         if (ui.details.open) ui.details.close();
-        ui["scan-status"].textContent = "Viewing an imported JSON report.";
+        setScanStatus("Viewing an imported JSON report.");
         updateScanControls();
       }
     } catch (error) {
@@ -795,28 +944,31 @@
 
   const embedded = JSON.parse(byId("inventory-data").textContent);
   if (embedded) useReport(embedded);
-  else if (!localToken) ui.welcome.hidden = false;
+  else {
+    ui.welcome.hidden = false;
+    if (localToken) ui["welcome-message"].textContent = "Choose an AWS profile and select Scan to load your inventory.";
+  }
 
   if (localToken) {
     ui["local-scan"].hidden = false;
     ui["aws-profile"].addEventListener("change", () => {
       selection.clear();
       ui["scan-error"].hidden = true;
-      ui["scan-status"].textContent = liveScan && selectedProfile() !== liveScan.profile ?
-        "Scan with the selected profile to refresh the inventory." : "";
+      if (liveScan && selectedProfile() !== liveScan.profile) {
+        setScanStatus("Scan with the selected profile to refresh the inventory.");
+      } else if (canUseScan(liveScan)) {
+        setScanStatus("Scan finished", "success");
+      } else {
+        setScanStatus("");
+      }
       updateScanControls();
       if (ui.sort.value === "delete") render();
     });
     ui.scan.addEventListener("click", scanResources);
     ui["check-delete-permissions"].addEventListener("click", checkDeletePermissions);
     ui["reload-profiles"].addEventListener("click", loadProfiles);
-    ui["select-page"].addEventListener("click", () => {
-      if (deleteBusy || permissionBusy || !canUseScan(liveScan)) return;
-      for (const { item } of visibleCards) {
-        if (deletionAvailable(item)) selection.add(item);
-      }
-      updateSelectionControls();
-    });
+    ui["select-page"].addEventListener("click", () => selectPage(true));
+    ui["select-page-all"].addEventListener("change", () => selectPage(ui["select-page-all"].checked));
     ui["clear-selection"].addEventListener("click", () => {
       selection.clear();
       updateSelectionControls();
