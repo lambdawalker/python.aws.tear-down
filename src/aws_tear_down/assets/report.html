@@ -150,13 +150,13 @@
 
   <template id="card">
     <div class="card-slot">
-      <button type="button" class="card" aria-haspopup="dialog">
-        <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong></span>
+      <button type="button" class="card" disabled>
+        <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong><span class="card-check" aria-hidden="true">✓</span></span>
         <span class="card-type"></span>
         <span class="card-meta"><span class="badge card-region"></span><time class="card-date"></time></span>
         <span class="badge card-deletion-status" hidden></span>
       </button>
-      <label class="card-selection" title="Select resource" hidden><input class="resource-select" type="checkbox"></label>
+      <button type="button" class="button card-info" aria-haspopup="dialog">Info</button>
     </div>
   </template>
   <template id="resource-actions">
