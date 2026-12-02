@@ -229,7 +229,7 @@
   function makeCard(item) {
     const element = ui.card.content.firstElementChild.cloneNode(true);
     const card = element.querySelector(".card");
-    const checkbox = element.querySelector(".resource-select");
+    const info = element.querySelector(".card-info");
     const badge = card.querySelector(".card-deletion-status");
     const name = card.querySelector(".card-name");
     const created = card.querySelector(".card-date");
@@ -241,16 +241,15 @@
     if (item.created) created.dateTime = item.created.toISOString();
     else created.classList.add("unknown");
     iconFor(card.querySelector(".service-icon"), item.icon);
-    card.addEventListener("click", () => openResource(item));
-    checkbox.setAttribute("aria-label", `Select ${item.id}`);
-    checkbox.addEventListener("change", () => {
-      if (!deleteBusy && canDelete(item, liveScan)) {
-        if (checkbox.checked) selection.add(item);
-        else selection.delete(item);
-      }
+    card.addEventListener("click", () => {
+      if (deleteBusy || !canDelete(item, liveScan)) return;
+      if (selection.has(item)) selection.delete(item);
+      else selection.add(item);
       updateSelectionControls();
     });
-    return { item, element, card, checkbox, badge };
+    info.setAttribute("aria-label", `Info for ${item.name}`);
+    info.addEventListener("click", () => openResource(item));
+    return { item, element, card, badge };
   }
 
   function showDetails(title, ...body) {
@@ -464,17 +463,15 @@
   function updateSelectionControls() {
     const active = canUseScan(liveScan);
     let pageHasUnselected = false;
-    for (const { item, element, checkbox, badge } of visibleCards) {
+    for (const { item, card, badge } of visibleCards) {
       const selectable = active && deletionAvailable(item);
-      const checked = selectable && selection.has(item);
-      element.classList.toggle("selectable", selectable);
-      element.classList.toggle("selected", checked);
-      checkbox.parentElement.hidden = !selectable;
-      checkbox.disabled = !selectable || deleteBusy;
-      checkbox.checked = checked;
+      const selected = selection.has(item);
+      card.disabled = !selectable || deleteBusy;
+      if (selectable) card.setAttribute("aria-pressed", String(selected));
+      else card.removeAttribute("aria-pressed");
       badge.hidden = item.deletionResult === null;
       badge.textContent = deletionLabels.get(item.deletionResult?.status) ?? "";
-      if (selectable && !checked) pageHasUnselected = true;
+      if (selectable && !selected) pageHasUnselected = true;
     }
     ui.selection.hidden = !active || !resources.some(deletionAvailable);
     ui["selection-count"].textContent = `${number.format(selection.size)} selected`;
@@ -658,8 +655,8 @@
         event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || ui.details.open || ui["delete-dialog"].open) return;
     const target = event.target;
     if (target instanceof Element && (target.isContentEditable ||
-        target.closest('input:not([type="checkbox"]), textarea, select, [role="textbox"]'))) return;
-    const focused = visibleCards.find(({ card, checkbox }) => card === target || checkbox === target);
+        target.closest('input, textarea, select, [role="textbox"]'))) return;
+    const focused = visibleCards.find(({ card }) => card === target);
     const items = selection.size ? [...selection] : focused ? [focused.item] : [];
     if (confirmDeletion(items, liveScan)) event.preventDefault();
   }
