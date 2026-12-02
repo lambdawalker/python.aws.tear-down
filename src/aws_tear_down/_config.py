@@ -7,10 +7,13 @@ from collections.abc import Iterator
 from functools import partial
 
 from ._scan import GLOBAL_RESOURCE_TYPES, ClientSession, Job, client, pages
-from .models import Resource, ScanIssue
+from .models import Resource, ScanIssue, _format_creation_time
 
 _SOURCE = "config"
-_QUERY = "SELECT resourceType, resourceId, resourceName, arn, accountId, awsRegion"
+_QUERY = (
+    "SELECT resourceType, resourceId, resourceName, arn, accountId, awsRegion, "
+    "resourceCreationTime"
+)
 _SELECT = "SelectResourceConfig"
 _STATUS = "DescribeConfigurationRecorderStatus"
 _RECORDERS = "DescribeConfigurationRecorders"
@@ -111,6 +114,7 @@ def _resource(
         arn=arn,
         name=name if isinstance(name, str) and name else None,
         sources=(_SOURCE,),
+        created_at=_format_creation_time(item.get("resourceCreationTime")),
     )
 
 

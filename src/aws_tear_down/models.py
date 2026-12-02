@@ -1,12 +1,15 @@
 """Public result types returned by the inventory scanner."""
 
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any, Literal
+
+from botocore.utils import parse_timestamp
 
 
 @dataclass(frozen=True)
 class Resource:
-    """Identity metadata for one resource owned by the scanned account."""
+    """Metadata for an owned resource, with its creation timestamp in UTC when known."""
 
     account_id: str
     resource_type: str
@@ -15,6 +18,23 @@ class Resource:
     arn: str | None = None
     name: str | None = None
     sources: tuple[str, ...] = ()
+    created_at: str | None = None
+
+
+def _format_creation_time(value: object, *, milliseconds: bool = False) -> str | None:
+    """Normalize a timestamp supplied by an AWS service to ISO 8601 UTC."""
+    try:
+        if isinstance(value, str):
+            value = parse_timestamp(value)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            seconds = value / 1000 if milliseconds else value
+            value = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        if isinstance(value, datetime) and value.utcoffset() is not None:
+            timestamp = value.astimezone(timezone.utc).isoformat()
+            return timestamp.removesuffix("+00:00") + "Z"
+    except (OSError, OverflowError, ValueError):
+        pass
+    return None
 
 
 @dataclass(frozen=True)

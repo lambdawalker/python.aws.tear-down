@@ -20,6 +20,18 @@ uv run --locked aws-inventory --help
 
 The command writes JSON to stdout. It exits with code `0` when collectors report no issues and `3` when it produces a partial report. A scan that cannot start exits with code `1`. Invalid command syntax exits with code `2`. Diagnostics go to stderr.
 
+## View an inventory in your browser
+
+```bash
+uv run --locked aws-inventory --profile development --html inventory.html > inventory.json
+```
+
+Open `inventory.html` in a browser. The dashboard uses the artifact card layout from the [Infra Composer deployment overview](https://github.com/lambdawalker/go.infra.composer/blob/631f6eaa16632c866fb9abaa6e2f7c0d66d68b6a/deploycli/internal/wizardweb/ui/workspace.css#L144-L158). Search by name, ID, or ARN, filter by type, region, and UTC creation dates, and sort by creation date, type, name, or region. Open a card for its identifiers and sources, or select Coverage to see gaps in the scan.
+
+The generated page includes the inventory and works offline. Use **Open JSON** to switch to another report in the current tab. The dashboard reads the file in the browser without uploading it. The HTML file contains the same resource identifiers as the JSON report.
+
+`created_at` is a UTC timestamp when a supported AWS API provides creation information, or `null` when it is unavailable. The date filter excludes unknown dates, and date sorts put them last. AWS reports an S3 bucket creation date that can change after some edits. For EC2 instances, the inventory uses the initial primary network interface attachment time when available.
+
 ## Use from Python
 
 ```python

@@ -12,7 +12,7 @@ from botocore.client import BaseClient
 from botocore.exceptions import ClientError, PaginationError
 
 from ._scan import AWS_ERRORS, ClientSession, Job, aws_issue, client, pages
-from .models import Resource, ScanIssue
+from .models import Resource, ScanIssue, _format_creation_time
 
 
 @dataclass(frozen=True)
@@ -30,12 +30,37 @@ class _List:
     excluded_states: tuple[str, frozenset[str]] | None = None
     page_token: str | None = None
     more_results: str | None = None
+    created_at_field: str | None = None
 
 
 _GLOBAL_LISTS = (
-    _List("iam", "list_users", "Users", "AWS::IAM::User", "UserName", "Arn"),
-    _List("iam", "list_groups", "Groups", "AWS::IAM::Group", "GroupName", "Arn"),
-    _List("iam", "list_roles", "Roles", "AWS::IAM::Role", "RoleName", "Arn"),
+    _List(
+        "iam",
+        "list_users",
+        "Users",
+        "AWS::IAM::User",
+        "UserName",
+        "Arn",
+        created_at_field="CreateDate",
+    ),
+    _List(
+        "iam",
+        "list_groups",
+        "Groups",
+        "AWS::IAM::Group",
+        "GroupName",
+        "Arn",
+        created_at_field="CreateDate",
+    ),
+    _List(
+        "iam",
+        "list_roles",
+        "Roles",
+        "AWS::IAM::Role",
+        "RoleName",
+        "Arn",
+        created_at_field="CreateDate",
+    ),
     _List(
         "iam",
         "list_policies",
@@ -44,6 +69,7 @@ _GLOBAL_LISTS = (
         "PolicyName",
         "Arn",
         options={"Scope": "Local"},
+        created_at_field="CreateDate",
     ),
     _List(
         "iam",
@@ -52,6 +78,7 @@ _GLOBAL_LISTS = (
         "AWS::IAM::InstanceProfile",
         "InstanceProfileName",
         "Arn",
+        created_at_field="CreateDate",
     ),
     _List(
         "iam",
@@ -60,6 +87,7 @@ _GLOBAL_LISTS = (
         "AWS::IAM::ServerCertificate",
         "ServerCertificateName",
         "Arn",
+        created_at_field="UploadDate",
     ),
     _List(
         "iam",
@@ -76,6 +104,7 @@ _GLOBAL_LISTS = (
         "AWS::IAM::SAMLProvider",
         arn_field="Arn",
         id_prefix="saml-provider/",
+        created_at_field="CreateDate",
     ),
     _List(
         "cloudfront",
@@ -125,7 +154,7 @@ _GLOBAL_LISTS = (
 )
 
 
-# The last value is the resource component from the EC2 authorization reference.
+# Each entry ends with the EC2 ARN resource component and optional creation field.
 _EC2_LISTS = (
     ("describe_vpcs", "Vpcs", "VPC", "VpcId", "vpc"),
     ("describe_subnets", "Subnets", "Subnet", "SubnetId", "subnet"),
@@ -172,7 +201,7 @@ _EC2_LISTS = (
         "network-interface",
     ),
     ("describe_addresses", "Addresses", "EIP", "AllocationId", "elastic-ip"),
-    ("describe_volumes", "Volumes", "Volume", "VolumeId", "volume"),
+    ("describe_volumes", "Volumes", "Volume", "VolumeId", "volume", "CreateTime"),
     (
         "describe_vpn_gateways",
         "VpnGateways",
@@ -194,15 +223,16 @@ _EC2_LISTS = (
         "CustomerGatewayId",
         "customer-gateway",
     ),
-    ("describe_key_pairs", "KeyPairs", "KeyPair", "KeyName", "key-pair"),
+    ("describe_key_pairs", "KeyPairs", "KeyPair", "KeyName", "key-pair", "CreateTime"),
     (
         "describe_launch_templates",
         "LaunchTemplates",
         "LaunchTemplate",
         "LaunchTemplateId",
         "launch-template",
+        "CreateTime",
     ),
-    ("describe_hosts", "Hosts", "Host", "HostId", "dedicated-host"),
+    ("describe_hosts", "Hosts", "Host", "HostId", "dedicated-host", "AllocationTime"),
 )
 
 
@@ -221,6 +251,7 @@ def _ec2_list(
     resource_type: str,
     id_field: str,
     arn_kind: str,
+    created_at_field: str | None = None,
     **options: Any,
 ) -> _List:
     arn_account = "" if arn_kind in {"image", "snapshot"} else "{account}"
@@ -234,6 +265,7 @@ def _ec2_list(
         f"AWS::EC2::{resource_type}",
         id_field,
         arn_format=f"ec2:{{region}}:{arn_account}:{arn_kind}/{{id}}",
+        created_at_field=created_at_field,
         **options,
     )
 
@@ -247,6 +279,7 @@ _EVENT_BUSES = _List(
     "Name",
     "Arn",
     page_token="NextToken",
+    created_at_field="CreationTime",
 )
 _ECS_CLUSTERS = _List(
     "ecs", "list_clusters", "clusterArns", "AWS::ECS::Cluster", id_prefix="cluster/"
@@ -290,6 +323,7 @@ _REGIONAL_LISTS = (
         "SnapshotId",
         "snapshot",
         options={"OwnerIds": ["self"]},
+        created_at_field="StartTime",
     ),
     _ec2_list(
         "describe_images",
@@ -303,6 +337,7 @@ _REGIONAL_LISTS = (
             "IncludeDeprecated": True,
             "IncludeDisabled": True,
         },
+        created_at_field="CreationDate",
     ),
     _ec2_list(
         "describe_nat_gateways",
@@ -311,6 +346,7 @@ _REGIONAL_LISTS = (
         "NatGatewayId",
         "natgateway",
         excluded_states=("State", _DELETED),
+        created_at_field="CreateTime",
     ),
     _ec2_list(
         "describe_vpc_endpoints",
@@ -319,6 +355,7 @@ _REGIONAL_LISTS = (
         "VpcEndpointId",
         "vpc-endpoint",
         excluded_states=("State", _DELETED),
+        created_at_field="CreationTimestamp",
     ),
     _ec2_list(
         "describe_transit_gateways",
@@ -328,6 +365,7 @@ _REGIONAL_LISTS = (
         "transit-gateway",
         arn_field="TransitGatewayArn",
         excluded_states=("State", _DELETED),
+        created_at_field="CreationTime",
     ),
     _List(
         "autoscaling",
@@ -336,6 +374,7 @@ _REGIONAL_LISTS = (
         "AWS::AutoScaling::AutoScalingGroup",
         "AutoScalingGroupName",
         "AutoScalingGroupARN",
+        created_at_field="CreatedTime",
     ),
     _List(
         "elasticbeanstalk",
@@ -344,6 +383,7 @@ _REGIONAL_LISTS = (
         "AWS::ElasticBeanstalk::Application",
         "ApplicationName",
         "ApplicationArn",
+        created_at_field="DateCreated",
     ),
     _List(
         "elasticbeanstalk",
@@ -353,6 +393,7 @@ _REGIONAL_LISTS = (
         "EnvironmentId",
         "EnvironmentArn",
         "EnvironmentName",
+        created_at_field="DateCreated",
     ),
     _List(
         "elb",
@@ -361,6 +402,7 @@ _REGIONAL_LISTS = (
         "AWS::ElasticLoadBalancing::LoadBalancer",
         "LoadBalancerName",
         arn_format="elasticloadbalancing:{region}:{account}:loadbalancer/{id}",
+        created_at_field="CreatedTime",
     ),
     _List(
         "elbv2",
@@ -369,6 +411,7 @@ _REGIONAL_LISTS = (
         "AWS::ElasticLoadBalancingV2::LoadBalancer",
         "LoadBalancerName",
         "LoadBalancerArn",
+        created_at_field="CreatedTime",
     ),
     _List(
         "elbv2",
@@ -387,6 +430,7 @@ _REGIONAL_LISTS = (
         "BucketArn",
         arn_format="s3express:{region}:{account}:bucket/{id}",
         options={"MaxDirectoryBuckets": 1000},
+        created_at_field="CreationDate",
     ),
     _List(
         "lambda",
@@ -411,6 +455,7 @@ _REGIONAL_LISTS = (
         "id",
         name_field="name",
         arn_format="apigateway:{region}::/restapis/{id}",
+        created_at_field="createdDate",
     ),
     _List(
         "apigatewayv2",
@@ -420,6 +465,7 @@ _REGIONAL_LISTS = (
         "ApiId",
         name_field="Name",
         arn_format="apigateway:{region}::/apis/{id}",
+        created_at_field="CreatedDate",
     ),
     _EVENT_BUSES,
     _List(
@@ -429,6 +475,7 @@ _REGIONAL_LISTS = (
         "AWS::Scheduler::ScheduleGroup",
         "Name",
         "Arn",
+        created_at_field="CreationDate",
     ),
     _List(
         "scheduler",
@@ -438,8 +485,17 @@ _REGIONAL_LISTS = (
         arn_field="Arn",
         name_field="Name",
         id_prefix="schedule/",
+        created_at_field="CreationDate",
     ),
-    _List("pipes", "list_pipes", "Pipes", "AWS::Pipes::Pipe", "Name", "Arn"),
+    _List(
+        "pipes",
+        "list_pipes",
+        "Pipes",
+        "AWS::Pipes::Pipe",
+        "Name",
+        "Arn",
+        created_at_field="CreationTime",
+    ),
     _List(
         "stepfunctions",
         "list_state_machines",
@@ -447,6 +503,7 @@ _REGIONAL_LISTS = (
         "AWS::StepFunctions::StateMachine",
         "name",
         "stateMachineArn",
+        created_at_field="creationDate",
     ),
     _List(
         "acm",
@@ -469,9 +526,18 @@ _REGIONAL_LISTS = (
                 ]
             }
         },
+        created_at_field="CreatedAt",
     ),
     _List("kms", "list_keys", "Keys", "AWS::KMS::Key", "KeyId", "KeyArn"),
-    _List("kms", "list_aliases", "Aliases", "AWS::KMS::Alias", "AliasName", "AliasArn"),
+    _List(
+        "kms",
+        "list_aliases",
+        "Aliases",
+        "AWS::KMS::Alias",
+        "AliasName",
+        "AliasArn",
+        created_at_field="CreationDate",
+    ),
     _List(
         "cloudformation",
         "list_stacks",
@@ -481,6 +547,7 @@ _REGIONAL_LISTS = (
         "StackId",
         "StackName",
         excluded_states=("StackStatus", frozenset({"DELETE_COMPLETE"})),
+        created_at_field="CreationTime",
     ),
     _List(
         "rds",
@@ -489,6 +556,7 @@ _REGIONAL_LISTS = (
         "AWS::RDS::DBInstance",
         "DBInstanceIdentifier",
         "DBInstanceArn",
+        created_at_field="InstanceCreateTime",
     ),
     _List(
         "rds",
@@ -497,6 +565,7 @@ _REGIONAL_LISTS = (
         "AWS::RDS::DBCluster",
         "DBClusterIdentifier",
         "DBClusterArn",
+        created_at_field="ClusterCreateTime",
     ),
     _List(
         "rds",
@@ -505,6 +574,7 @@ _REGIONAL_LISTS = (
         "AWS::RDS::DBSnapshot",
         "DBSnapshotIdentifier",
         "DBSnapshotArn",
+        created_at_field="SnapshotCreateTime",
     ),
     _List(
         "rds",
@@ -513,6 +583,7 @@ _REGIONAL_LISTS = (
         "AWS::RDS::DBClusterSnapshot",
         "DBClusterSnapshotIdentifier",
         "DBClusterSnapshotArn",
+        created_at_field="SnapshotCreateTime",
     ),
     _List(
         "rds",
@@ -554,6 +625,7 @@ _REGIONAL_LISTS = (
         "logGroupName",
         "logGroupArn",
         arn_format="logs:{region}:{account}:log-group:{id}",
+        created_at_field="creationTime",
     ),
     _List(
         "secretsmanager",
@@ -563,6 +635,7 @@ _REGIONAL_LISTS = (
         "Name",
         "ARN",
         options={"IncludePlannedDeletion": True},
+        created_at_field="CreatedDate",
     ),
     _List(
         "ecr",
@@ -571,6 +644,7 @@ _REGIONAL_LISTS = (
         "AWS::ECR::Repository",
         "repositoryName",
         "repositoryArn",
+        created_at_field="createdAt",
     ),
     _ECS_CLUSTERS,
     _List(
@@ -589,6 +663,7 @@ _REGIONAL_LISTS = (
         "FileSystemId",
         "FileSystemArn",
         "Name",
+        created_at_field="CreationTime",
     ),
     _List(
         "fsx",
@@ -597,6 +672,7 @@ _REGIONAL_LISTS = (
         "AWS::FSx::FileSystem",
         "FileSystemId",
         "ResourceARN",
+        created_at_field="CreationTime",
     ),
     _List(
         "backup",
@@ -605,6 +681,7 @@ _REGIONAL_LISTS = (
         "AWS::Backup::BackupVault",
         "BackupVaultName",
         "BackupVaultArn",
+        created_at_field="CreationDate",
     ),
     _List(
         "backup",
@@ -614,6 +691,7 @@ _REGIONAL_LISTS = (
         "BackupPlanId",
         "BackupPlanArn",
         "BackupPlanName",
+        created_at_field="CreationDate",
     ),
     _List(
         "opensearch",
@@ -630,6 +708,7 @@ _REGIONAL_LISTS = (
         "AWS::Redshift::Cluster",
         "ClusterIdentifier",
         arn_format="redshift:{region}:{account}:cluster:{id}",
+        created_at_field="ClusterCreateTime",
     ),
     _List(
         "elasticache",
@@ -638,6 +717,7 @@ _REGIONAL_LISTS = (
         "AWS::ElastiCache::ReplicationGroup",
         "ReplicationGroupId",
         "ARN",
+        created_at_field="ReplicationGroupCreateTime",
     ),
     _List(
         "elasticache",
@@ -646,13 +726,7 @@ _REGIONAL_LISTS = (
         "AWS::ElastiCache::CacheCluster",
         "CacheClusterId",
         "ARN",
-    ),
-    _List(
-        "kinesis",
-        "list_streams",
-        "StreamNames",
-        "AWS::Kinesis::Stream",
-        arn_format="kinesis:{region}:{account}:stream/{id}",
+        created_at_field="CacheClusterCreateTime",
     ),
     _List(
         "firehose",
@@ -670,6 +744,7 @@ _REGIONAL_LISTS = (
         "AWS::StepFunctions::Activity",
         "name",
         "activityArn",
+        created_at_field="creationDate",
     ),
     _List(
         "ssm",
@@ -720,6 +795,7 @@ _REGIONAL_LISTS = (
         "AWS::Glue::Database",
         "Name",
         arn_format="glue:{region}:{account}:database/{id}",
+        created_at_field="CreateTime",
     ),
     _List(
         "glue",
@@ -736,6 +812,7 @@ _REGIONAL_LISTS = (
         "Name",
         arn_format="athena:{region}:{account}:workgroup/{id}",
         page_token="NextToken",
+        created_at_field="CreationTime",
     ),
     _List(
         "network-firewall",
@@ -761,6 +838,8 @@ class _Scope:
         resource_id: str,
         arn: str | None = None,
         name: str | None = None,
+        *,
+        created_at: str | None = None,
     ) -> Resource:
         arn_parts = arn.split(":", 5) if arn else []
         region = arn_parts[3] if len(arn_parts) == 6 and arn_parts[3] else self.region
@@ -772,6 +851,7 @@ class _Scope:
             arn=arn,
             name=name,
             sources=("native",),
+            created_at=created_at,
         )
 
 
@@ -815,6 +895,18 @@ def _items(aws: BaseClient, spec: _List, **filters: Any) -> Iterator[Any]:
 
 
 _RDS_ENGINE_TYPES = {"docdb": "DocDB", "neptune": "Neptune"}
+
+
+def _instance_creation_time(instance: dict) -> str | None:
+    # The primary network interface is attached at the initial launch.
+    for interface in instance.get("NetworkInterfaces", ()):
+        attachment = interface.get("Attachment", {})
+        if (
+            attachment.get("DeviceIndex") == 0
+            and attachment.get("NetworkCardIndex", 0) == 0
+        ):
+            return _format_creation_time(attachment.get("AttachTime"))
+    return None
 
 
 def _resource(
@@ -880,7 +972,15 @@ def _resource(
         resource_type = resource_type.replace("AWS::RDS::", f"AWS::{engine_service}::")
     if parent_id and not arn:
         identifier = f"{parent_id}/{identifier}"
-    return scope.resource(resource_type, identifier, arn, name)
+
+    created_at = None
+    if spec.created_at_field:
+        created_at = _format_creation_time(
+            fields.get(spec.created_at_field), milliseconds=spec.service == "logs"
+        )
+    elif spec.operation == "describe_instances":
+        created_at = _instance_creation_time(fields)
+    return scope.resource(resource_type, identifier, arn, name, created_at=created_at)
 
 
 def _collect(spec: _List, scope: _Scope, session: ClientSession) -> Iterator[Resource]:
@@ -952,6 +1052,7 @@ _NESTED_LISTS = (
             "AWS::Lambda::LayerVersion",
             arn_field="LayerVersionArn",
             id_prefix="layer:",
+            created_at_field="CreatedDate",
         ),
         "LayerName",
     ),
@@ -987,6 +1088,26 @@ def _collect_queues(scope: _Scope, session: ClientSession) -> Iterator[Resource]
                 name = pieces[1]
                 arn = f"arn:{scope.partition}:sqs:{scope.region}:{scope.account}:{name}"
                 yield scope.resource("AWS::SQS::Queue", url, arn, name)
+
+
+def _collect_streams(scope: _Scope, session: ClientSession) -> Iterator[Resource]:
+    aws = client(session, "kinesis", scope.endpoint)
+    for response in pages(aws, "list_streams"):
+        creation_times = {
+            stream["StreamName"]: _format_creation_time(
+                stream.get("StreamCreationTimestamp")
+            )
+            for stream in response.get("StreamSummaries", ())
+        }
+        for name in dict.fromkeys((*response.get("StreamNames", ()), *creation_times)):
+            arn = f"arn:{scope.partition}:kinesis:{scope.region}:{scope.account}:stream/{name}"
+            yield scope.resource(
+                "AWS::Kinesis::Stream",
+                name,
+                arn,
+                name,
+                created_at=creation_times.get(name),
+            )
 
 
 def _bucket_region(aws: BaseClient, bucket: str, account: str) -> str:
@@ -1034,6 +1155,7 @@ def _collect_buckets(
                     arn=f"arn:{scope.partition}:s3:::{name}",
                     name=name,
                     sources=("native",),
+                    created_at=_format_creation_time(bucket.get("CreationDate")),
                 )
 
 
@@ -1061,6 +1183,9 @@ def jobs(
             if alarm_types := spec.options.get("AlarmTypes"):
                 operation = f"{operation}({alarm_types[0]})"
             yield Job("native", region, operation, partial(_collect, spec, scope))
+        yield Job(
+            "native", region, "kinesis.list_streams", partial(_collect_streams, scope)
+        )
         for parent, child, parameter in _NESTED_LISTS:
             yield Job(
                 "native",

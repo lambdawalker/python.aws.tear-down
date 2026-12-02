@@ -39,13 +39,20 @@ def config_result(resource_type, resource_id, **properties):
 def test_config_queries_all_pages_and_keeps_owned_resource_identities(config_jobs):
     session, jobs, stubber = config_jobs
     expression = (
-        "SELECT resourceType, resourceId, resourceName, arn, accountId, awsRegion"
+        "SELECT resourceType, resourceId, resourceName, arn, accountId, awsRegion, "
+        "resourceCreationTime"
     )
     stubber.add_response(
         "select_resource_config",
         {
             "Results": [
-                config_result("AWS::S3::Bucket", "owned", arn="arn:aws:s3:::owned"),
+                config_result(
+                    "AWS::S3::Bucket",
+                    "owned",
+                    arn="arn:aws:s3:::owned",
+                    resourceCreationTime="2024-01-01T03:00:00+03:00",
+                    configurationItemCaptureTime="2024-02-01T00:00:00Z",
+                ),
                 config_result("AWS::S3::Bucket", "foreign", accountId="234567890123"),
             ],
             "NextToken": "page-2",
@@ -62,6 +69,7 @@ def test_config_queries_all_pages_and_keeps_owned_resource_identities(config_job
                     "cluster-main",
                     arn=f"arn:aws:rds::{ACCOUNT_ID}:global-cluster:cluster-main",
                     resourceName="aurora-main",
+                    configurationItemCaptureTime="2024-03-01T00:00:00Z",
                 ),
                 config_result(
                     "AWS::SQS::Queue",
@@ -69,7 +77,10 @@ def test_config_queries_all_pages_and_keeps_owned_resource_identities(config_job
                     arn=f"arn:aws:sqs:{REGION}:234567890123:foreign-arn",
                 ),
                 config_result(
-                    "AWS::Example::GlobalThing", "global-1", awsRegion="global"
+                    "AWS::Example::GlobalThing",
+                    "global-1",
+                    awsRegion="global",
+                    resourceCreationTime="malformed",
                 ),
             ],
         },
@@ -85,6 +96,11 @@ def test_config_queries_all_pages_and_keeps_owned_resource_identities(config_job
         ("global-1", None, None),
     ]
     assert all(item.sources == ("config",) for item in resources)
+    assert [item.created_at for item in resources] == [
+        "2024-01-01T00:00:00Z",
+        None,
+        None,
+    ]
     assert [item.code for item in items if isinstance(item, ScanIssue)] == [
         "UnverifiedOwner",
         "InvalidConfigResult",
