@@ -1,6 +1,6 @@
 # AWS account inventory
 
-`aws-tear-down` is a Python library for listing the infrastructure resources visible to AWS credentials in one account. It discovers enabled regions, scans regional and global APIs, and combines duplicate records by ARN when available. It makes read-only requests and returns resource identity metadata.
+`aws-tear-down` is a Python library for listing the infrastructure resources visible to AWS credentials in one account. It discovers enabled regions, scans regional and global APIs, and combines duplicate records by ARN when available. Inventory scans return resource identity metadata through read-only requests.
 
 ## Install
 
@@ -28,7 +28,7 @@ uv run --locked aws-inventory --profile development --html inventory.html > inve
 
 Open `inventory.html` in a browser. The dashboard uses the artifact card layout from the [Infra Composer deployment overview](https://github.com/lambdawalker/go.infra.composer/blob/631f6eaa16632c866fb9abaa6e2f7c0d66d68b6a/deploycli/internal/wizardweb/ui/workspace.css#L144-L158). Search by name, ID, or ARN, filter by type, region, and UTC creation dates, and sort by creation date, type, name, or region. Open a card for its identifiers and sources, or select Coverage to see gaps in the scan.
 
-The generated page includes the inventory and works offline. Use **Open JSON** to switch to another report in the current tab. The dashboard reads the file in the browser without uploading it. The HTML file contains the same resource identifiers as the JSON report.
+The generated page includes the inventory and works offline. Use **Open JSON** to switch to another report in the current tab. The dashboard reads the file in the browser without uploading it. The HTML file contains the same resource identifiers as the JSON report. The Region menu shows the number of resources in each region in the loaded inventory.
 
 `created_at` is a UTC timestamp when a supported AWS API provides creation information, or `null` when it is unavailable. The date filter excludes unknown dates, and date sorts put them last. AWS reports an S3 bucket creation date that can change after some edits. For EC2 instances, the inventory uses the initial primary network interface attachment time when available.
 
@@ -40,7 +40,9 @@ uv run --locked aws-inventory --web
 
 Choose an AWS profile or the default credential chain, then select **Scan**. Use `--profile` to preselect a profile. Use `--no-open` to print the browser URL, or `--port` to choose its local port. The dashboard connects to AWS from the machine running the command.
 
-Open an eligible resource card and choose **Delete resource**. The confirmation displays the account, region, resource identifier, and deletion effect. Enter the identifier shown to send one deletion request. AWS may complete it asynchronously. Scan again to check the resource's current state.
+Open an eligible resource card and choose **Delete resource**. The dialog shows the account, region, identifier, and deletion effect. Type the identifier shown to confirm.
+
+To delete several resources, select the checkboxes and choose **Delete selected** or press **Delete**. The dialog lists every selected resource, including resources on other pages or hidden by a filter. Enter the displayed phrase, such as `DELETE 3`, to confirm the batch. The results show the outcome of each request. AWS may complete accepted requests asynchronously. Scan again to check the resources' current state.
 
 Delete actions are available for the following native inventory records. AWS enforces the selected profile's permissions, dependency checks, and service deletion protections.
 

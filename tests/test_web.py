@@ -73,12 +73,23 @@ class FakeAWS:
         self.identity = {"Account": ACCOUNT, "Arn": f"arn:aws:iam::{ACCOUNT}:user/test"}
         self.scans = []
         self.identity_checks = []
+        self.identity_outcomes = []
         self.deletions = []
+        self.deletion_errors = {}
+        self.deletion_attempts = []
 
         monkeypatch.setattr(_web.boto3, "Session", self.session)
         monkeypatch.setattr(_web, "list_resources", self.scan)
         monkeypatch.setattr(_web, "client", self.client)
         monkeypatch.setattr(_web, "deletion_action", self.action)
+
+    def add_volumes(self, count):
+        resources = self.inventory.resources
+        volumes = tuple(
+            replace(resources[0], resource_id=f"vol-{index:08x}")
+            for index in range(count)
+        )
+        self.inventory = replace(self.inventory, resources=resources + volumes)
 
     def session(self, profile_name=None, *, botocore_session=None):
         if botocore_session is not None:
@@ -99,7 +110,14 @@ class FakeAWS:
 
         def get_caller_identity():
             self.identity_checks.append((session, region))
-            return self.identity
+            outcome = (
+                self.identity_outcomes.pop(0)
+                if self.identity_outcomes
+                else self.identity
+            )
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
         return SimpleNamespace(get_caller_identity=get_caller_identity)
 
@@ -108,6 +126,10 @@ class FakeAWS:
             return None
 
         def execute(session):
+            self.deletion_attempts.append(resource)
+            error = self.deletion_errors.pop(resource, None)
+            if error is not None:
+                raise error
             self.deletions.append((session, resource))
             return "DeleteVolume accepted"
 
@@ -151,6 +173,20 @@ def delete_payload(scan, index=0):
     }
 
 
+def batch_payload(scan, resource_ids=None):
+    if resource_ids is None:
+        resource_ids = [
+            resource["delete"]["id"]
+            for resource in scan["resources"]
+            if "delete" in resource
+        ]
+    return {
+        "scan_id": scan["scan_id"],
+        "resource_ids": resource_ids,
+        "confirmation": f"DELETE {len(resource_ids)}",
+    }
+
+
 def test_opening_dashboard_and_listing_profiles_do_not_scan(
     dashboard, fake_aws, monkeypatch
 ):
@@ -176,6 +212,8 @@ def test_opening_dashboard_and_listing_profiles_do_not_scan(
         ("POST", "/api/scan", {"Origin": "http://127.0.0.1"}),
         ("POST", "/api/delete", {"Origin": "https://example.test"}),
         ("POST", "/api/delete", {TOKEN_HEADER: None}),
+        ("POST", "/api/delete-batch", {"Origin": "https://example.test"}),
+        ("POST", "/api/delete-batch", {TOKEN_HEADER: None}),
     ],
 )
 def test_api_rejects_untrusted_requests(dashboard, fake_aws, method, path, headers):
@@ -319,6 +357,9 @@ def test_scan_blocks_concurrent_scan_and_delete(dashboard, fake_aws, monkeypatch
             assert started.wait(timeout=5)
             assert dashboard.post("/api/scan", {"profile": "cleanup"})[0] == 409
             assert dashboard.post("/api/delete", delete_payload(scan))[0] == 409
+            status, body = dashboard.post("/api/delete-batch", batch_payload(scan))
+            assert status == 409
+            assert "current operation" in json.loads(body)["error"]
             assert fake_aws.deletions == []
         finally:
             release.set()
@@ -364,3 +405,150 @@ def test_delete_reports_blocked_or_unverified_request(
 
     assert dashboard.post("/api/delete", request)[0] == 409
     assert len(attempts) == expected_attempts
+
+
+def test_delete_batch_preflights_every_resource_before_using_aws(dashboard, fake_aws):
+    stale_scan = dashboard.scan("audit")
+    scan = dashboard.scan("cleanup")
+    request = batch_payload(scan)
+    first, _ = request["resource_ids"]
+
+    for invalid_request, expected_status in (
+        (batch_payload(stale_scan), 409),
+        (batch_payload(scan, [first, "not-a-scan-resource"]), 409),
+        (batch_payload(scan, [first, first]), 400),
+        (batch_payload(scan, [first]), 400),
+        (batch_payload(scan, [first, []]), 400),
+        ({**request, "confirmation": "DELETE 2 "}, 400),
+        ({**request, "confirmation": "DELETE 3"}, 400),
+        ({**request, "extra": True}, 400),
+    ):
+        status, body = dashboard.post("/api/delete-batch", invalid_request)
+        assert status == expected_status
+        assert set(json.loads(body)) == {"error"}
+
+    assert fake_aws.identity_checks == fake_aws.deletion_attempts == []
+
+
+def test_delete_batch_reports_ordered_results_and_allows_retries_for_failed_rows(
+    dashboard, fake_aws
+):
+    fake_aws.add_volumes(2)
+    first, second, _, third, fourth = fake_aws.inventory.resources
+    fake_aws.deletion_errors[second] = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "Missing delete permission."}},
+        "DeleteVolume",
+    )
+    fake_aws.deletion_errors[third] = _web.DeletionBlocked(
+        "Deletion protection enabled."
+    )
+    scan = dashboard.scan("cleanup")
+    request = batch_payload(scan)
+    keys = request["resource_ids"]
+    keys.reverse()
+
+    status, body = dashboard.post("/api/delete-batch", request)
+    assert status == 200, body
+    result = json.loads(body)
+    assert result["requires_scan"] is False
+    assert [row["resource_id"] for row in result["results"]] == keys
+    assert [row["status"] for row in result["results"]] == [
+        "requested",
+        "failed",
+        "failed",
+        "requested",
+    ]
+    assert "Deletion protection enabled." in result["results"][1]["message"]
+    assert "AccessDenied" in result["results"][2]["message"]
+    assert fake_aws.deletion_attempts == [fourth, third, second, first]
+    session, _ = fake_aws.scans[0]
+    assert fake_aws.identity_checks == [(session, REGION)] * 4
+    assert fake_aws.deletions == [(session, fourth), (session, first)]
+
+    assert dashboard.post("/api/delete-batch", request)[0] == 409
+    assert dashboard.post("/api/delete", delete_payload(scan))[0] == 409
+    assert len(fake_aws.identity_checks) == len(fake_aws.deletion_attempts) == 4
+
+    status, body = dashboard.post("/api/delete-batch", batch_payload(scan, keys[1:3]))
+    assert status == 200, body
+    assert [row["status"] for row in json.loads(body)["results"]] == [
+        "requested",
+        "requested",
+    ]
+    assert fake_aws.deletions[-2:] == [(session, third), (session, second)]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        EndpointConnectionError(endpoint_url="https://ec2.us-east-1.amazonaws.com"),
+        ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}}, "DeleteVolume"),
+    ],
+)
+def test_delete_batch_stops_after_an_unverified_write(dashboard, fake_aws, failure):
+    fake_aws.add_volumes(1)
+    first, second, *_ = fake_aws.inventory.resources
+    fake_aws.deletion_errors[second] = failure
+    scan = dashboard.scan("cleanup")
+    request = batch_payload(scan)
+
+    status, body = dashboard.post("/api/delete-batch", request)
+    assert status == 200, body
+    result = json.loads(body)
+    assert result["requires_scan"] is True
+    assert [row["resource_id"] for row in result["results"]] == request["resource_ids"]
+    assert [row["status"] for row in result["results"]] == [
+        "requested",
+        "unverified",
+        "skipped",
+    ]
+    assert "Could not verify" in result["results"][1]["message"]
+    assert dashboard.post("/api/delete-batch", request)[0] == 409
+    assert dashboard.post("/api/delete", delete_payload(scan, index=3))[0] == 409
+    assert fake_aws.deletion_attempts == [first, second]
+
+
+@pytest.mark.parametrize(
+    ("identity_failure", "error_status", "message"),
+    [
+        ({"Account": "109876543210"}, 409, "The AWS account changed."),
+        (
+            EndpointConnectionError(endpoint_url="https://sts.us-east-1.amazonaws.com"),
+            502,
+            "Check your AWS profile and credentials.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("after_first_request", [False, True])
+def test_delete_batch_stops_when_aws_identity_cannot_be_verified(
+    dashboard, fake_aws, identity_failure, error_status, message, after_first_request
+):
+    fake_aws.add_volumes(1)
+    if after_first_request:
+        fake_aws.identity_outcomes.append(fake_aws.identity)
+    fake_aws.identity_outcomes.append(identity_failure)
+    scan = dashboard.scan("cleanup")
+    request = batch_payload(scan)
+
+    status, body = dashboard.post("/api/delete-batch", request)
+    result = json.loads(body)
+    if after_first_request:
+        assert status == 200, body
+        assert result["requires_scan"] is True
+        assert [row["resource_id"] for row in result["results"]] == request[
+            "resource_ids"
+        ]
+        assert [row["status"] for row in result["results"]] == [
+            "requested",
+            "skipped",
+            "skipped",
+        ]
+        assert message in result["results"][1]["message"]
+        assert fake_aws.deletion_attempts == [fake_aws.inventory.resources[0]]
+    else:
+        assert status == error_status, body
+        assert message in result["error"]
+        assert fake_aws.deletion_attempts == []
+
+    assert dashboard.post("/api/delete-batch", request)[0] == 409
+    assert dashboard.post("/api/delete", delete_payload(scan, index=1))[0] == 409

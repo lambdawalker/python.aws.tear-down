@@ -112,9 +112,28 @@
 
       <section class="results" aria-labelledby="results-heading">
         <div class="results-heading">
-          <h2 id="results-heading">Resources</h2>
+          <h2 id="results-heading" tabindex="-1">Resources</h2>
           <p id="result-count" role="status"></p>
         </div>
+        <div id="selection" class="selection" role="group" aria-label="Resource selection" hidden>
+          <p id="selection-count" role="status"></p>
+          <div class="selection-actions">
+            <button id="select-page" class="button" type="button">Select this page</button>
+            <button id="clear-selection" class="button quiet" type="button">Clear selection</button>
+            <button id="delete-selection" class="button danger" type="button" aria-haspopup="dialog" aria-keyshortcuts="Delete">Delete selected…</button>
+          </div>
+        </div>
+        <section id="delete-results" class="delete-results" aria-labelledby="delete-results-title" hidden>
+          <div class="delete-results-header">
+            <h3 id="delete-results-title" tabindex="-1">Deletion results</h3>
+            <div class="selection-actions">
+              <button id="dismiss-delete-results" class="button quiet" type="button">Dismiss</button>
+              <button id="rescan-delete-results" class="button" type="button">Rescan inventory</button>
+            </div>
+          </div>
+          <p id="delete-results-summary" role="status"></p>
+          <ul id="delete-results-list" class="deletion-list" aria-label="Results by resource" tabindex="0"></ul>
+        </section>
         <div id="cards" class="cards"></div>
         <div id="empty" class="empty" hidden>
           <h3>No matching resources</h3>
@@ -130,12 +149,15 @@
   </main>
 
   <template id="card">
-    <button type="button" class="card" aria-haspopup="dialog">
-      <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong></span>
-      <span class="card-type"></span>
-      <span class="card-meta"><span class="badge card-region"></span><time class="card-date"></time></span>
-      <span class="badge card-requested" hidden>Deletion requested</span>
-    </button>
+    <div class="card-slot">
+      <button type="button" class="card" aria-haspopup="dialog">
+        <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong></span>
+        <span class="card-type"></span>
+        <span class="card-meta"><span class="badge card-region"></span><time class="card-date"></time></span>
+        <span class="badge card-deletion-status" hidden></span>
+      </button>
+      <label class="card-selection" title="Select resource" hidden><input class="resource-select" type="checkbox"></label>
+    </div>
   </template>
   <template id="resource-actions">
     <div class="resource-actions">
@@ -162,7 +184,7 @@
     <form id="delete-form" class="dialog-content delete-form">
       <div id="delete-target"></div>
       <p id="delete-instructions">Type <code id="delete-identifier"></code> to confirm.</p>
-      <label class="field"><span>Confirmation identifier</span>
+      <label class="field"><span id="delete-confirmation-label">Confirmation identifier</span>
         <input id="delete-confirmation" type="text" aria-describedby="delete-instructions delete-validation" autocomplete="off" autocapitalize="off" spellcheck="false" required>
       </label>
       <p id="delete-validation" class="scan-status" role="status"></p>

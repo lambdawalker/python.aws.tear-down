@@ -54,7 +54,7 @@ body { margin: 0; min-width: 280px; line-height: 1.45; }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; opacity: .5; }
-button:focus-visible, input:focus-visible, select:focus-visible {
+button:focus-visible, input:focus-visible, select:focus-visible, .deletion-list:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
@@ -116,9 +116,20 @@ h2 { font-size: 1rem; font-weight: 670; }
 .results { margin-top: 24px; }
 .results-heading { margin-bottom: 10px; }
 .results-heading p, .pagination span { color: var(--muted); font-size: .875rem; }
+.selection, .delete-results { margin-bottom: 10px; padding: 8px 11px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.selection, .delete-results-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; }
+.selection p, .delete-results p { color: var(--muted); font-size: .875rem; }
+.selection p { font-variant-numeric: tabular-nums; }
+.selection-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.delete-results { display: grid; gap: 8px; }
+.delete-results h3 { font-size: 1rem; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(285px, 100%), 1fr)); gap: 9px; }
+.card-slot { display: grid; min-width: 0; position: relative; }
 .card { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 11px; border: 1px solid var(--border); border-radius: 5px; text-align: left; background: var(--surface); transition: background .14s ease, border-color .14s ease; }
-.card:hover, .card:focus-visible { background: var(--blue-fill); border-color: var(--focus); }
+.card:hover, .card:focus-visible, .card-slot.selected .card { background: var(--blue-fill); border-color: var(--focus); }
+.card-slot.selectable .card-top { padding-inline-end: 32px; }
+.card-selection { position: absolute; inset-block-start: 4px; inset-inline-end: 5px; display: grid; place-items: center; width: 36px; height: 36px; cursor: pointer; }
+.card-selection input { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); cursor: inherit; }
 .card-top, .card-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .service-icon { width: 25px; height: 25px; border-radius: 4px; background: var(--service, #47678b); color: #fff; display: grid; place-items: center; flex: none; }
 .service-icon svg { width: 17px; height: 17px; }
@@ -127,7 +138,7 @@ h2 { font-size: 1rem; font-weight: 670; }
 .card-meta { margin-top: auto; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
 .badge { display: inline-flex; max-width: 100%; align-items: center; padding: 1px 6px; border: 1px solid var(--subtle-border); border-radius: 4px; background: var(--elevated); color: var(--muted); font-size: .75rem; font-weight: 560; overflow-wrap: anywhere; }
 .badge.sample { background: var(--blue-fill); color: var(--blue); border-color: var(--focus); }
-.badge.card-requested { align-self: flex-start; background: var(--amber-fill); color: var(--amber); border-color: var(--amber); }
+.badge.card-deletion-status { align-self: flex-start; background: var(--amber-fill); color: var(--amber); border-color: var(--amber); }
 .card-date { font-size: .813rem; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .card-date.unknown { font-style: italic; }
 
@@ -157,9 +168,14 @@ dialog::backdrop { background: #141b2b85; }
 .delete-form .scan-status, .delete-form .delete-error { margin: 0; }
 .delete-form .scan-status:empty { display: none; }
 .delete-buttons { display: flex; justify-content: flex-end; }
-.issues { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
-.issues li { padding: 9px 11px; border: 1px solid var(--subtle-border); border-radius: 4px; background: var(--surface); overflow-wrap: anywhere; }
+.issues, .deletion-list { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
+.issues li, .deletion-list li { padding: 9px 11px; border: 1px solid var(--subtle-border); border-radius: 4px; background: var(--surface); overflow-wrap: anywhere; }
 .issue-meta, .issues p { color: var(--muted); font-size: .875rem; margin-top: 3px; }
+.deletion-list { max-height: min(40vh, 440px); overflow: auto; overscroll-behavior: contain; }
+.delete-form .deletion-list { margin-top: 10px; }
+.delete-results .deletion-list:focus-visible { outline-offset: 1px; }
+.delete-result-line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: start; gap: 4px 10px; font-size: .875rem; }
+.delete-result-message { margin-top: 4px; }
 
 @media (max-width: 850px) {
   .shell { width: calc(100% - 38px); }
