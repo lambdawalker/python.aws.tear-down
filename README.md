@@ -28,6 +28,8 @@ uv run --locked aws-inventory --profile development --html inventory.html > inve
 
 Open `inventory.html` in a browser. Switch between the **Table** and **Grid** views, search by name, ID, ARN, or type, and sort by creation date, type, name, or region. The **Regions** and **Resource types** panels show counts from the loaded inventory and let you select several entries in each. Use **Dates** to filter by UTC creation date and **Coverage** to see gaps in the scan.
 
+Drag the handle at the bottom of either filter panel to adjust its height. With the handle focused, use **Up** or **Down** to resize it, or **Home** and **End** to reach its minimum and maximum heights.
+
 The generated page includes the inventory and works offline. Choose **Info** on any resource to view its identifiers and sources. Use **Open JSON** to switch to another report in the current tab. The dashboard reads the file in the browser without uploading it. The HTML file contains the same resource identifiers as the JSON report.
 
 `created_at` is a UTC timestamp when a supported AWS API provides creation information, or `null` when it is unavailable. The date filter excludes unknown dates, and date sorts put them last. AWS reports an S3 bucket creation date that can change after some edits. For EC2 instances, the inventory uses the initial primary network interface attachment time when available.
