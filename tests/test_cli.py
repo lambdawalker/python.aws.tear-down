@@ -130,3 +130,28 @@ def test_invalid_arguments_stop_before_inventory(monkeypatch, capsys):
     assert error.value.code == 2
     assert captured.out == ""
     assert "--max-workers" in captured.err
+
+
+def test_web_starts_dashboard_with_profile_as_a_preference(monkeypatch):
+    from aws_tear_down import _web
+
+    calls = []
+    monkeypatch.setattr(
+        _web,
+        "serve_dashboard",
+        lambda options, **settings: calls.append((options, settings)),
+    )
+    monkeypatch.setattr(
+        cli, "list_resources", lambda **_: pytest.fail("Unexpected scan")
+    )
+
+    assert (
+        cli.main(["--web", "--no-open", "--profile", "cleanup", "--region", REGION])
+        == 0
+    )
+    assert calls == [
+        (
+            {"regions": [REGION]},
+            {"preferred_profile": "cleanup", "port": 0, "open_browser": False},
+        )
+    ]

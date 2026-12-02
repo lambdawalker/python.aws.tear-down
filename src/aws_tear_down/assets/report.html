@@ -29,6 +29,21 @@
 
   <main class="shell main">
     <p id="import-error" class="notice" role="alert" hidden></p>
+    <section id="local-scan" class="scan-panel" aria-labelledby="scan-heading" hidden>
+      <h2 id="scan-heading">Scan AWS resources</h2>
+      <div id="scan-controls" class="scan-controls">
+        <label class="field scan-profile"><span>AWS profile</span>
+          <select id="aws-profile" disabled>
+            <option value="@choose" disabled selected>Choose an AWS profile</option>
+            <option value="">Default credential chain</option>
+          </select>
+        </label>
+        <button id="scan" class="button primary" type="button" disabled>Scan</button>
+        <button id="reload-profiles" class="button" type="button" hidden>Reload profiles</button>
+      </div>
+      <p id="scan-status" class="scan-status" role="status"></p>
+      <p id="scan-error" class="notice scan-error" role="alert" hidden></p>
+    </section>
     <section id="welcome" class="empty welcome" hidden>
       <h1>Resource inventory</h1>
       <p>Open a JSON report from <code>aws-inventory</code> to browse your AWS resources.</p>
@@ -37,10 +52,11 @@
       <div class="page-heading">
         <div>
           <div class="heading-line">
-            <h1 id="heading">Resource inventory</h1>
+            <h1 id="heading" tabindex="-1">Resource inventory</h1>
             <span id="sample" class="badge sample" hidden>Sample data</span>
           </div>
           <p class="account">AWS account <code id="account"></code></p>
+          <p id="scan-context" class="account" hidden>AWS profile <code id="scan-profile"></code></p>
         </div>
       </div>
 
@@ -118,7 +134,18 @@
       <span class="card-top"><span class="service-icon" aria-hidden="true"></span><strong class="card-name"></strong></span>
       <span class="card-type"></span>
       <span class="card-meta"><span class="badge card-region"></span><time class="card-date"></time></span>
+      <span class="badge card-requested" hidden>Deletion requested</span>
     </button>
+  </template>
+  <template id="resource-actions">
+    <div class="resource-actions">
+      <button type="button" class="button danger resource-delete" aria-haspopup="dialog">Delete resource…</button>
+      <div class="deletion-result" hidden>
+        <p class="deletion-status" role="status"></p>
+        <p class="deletion-message" hidden></p>
+        <button type="button" class="button resource-rescan">Rescan inventory</button>
+      </div>
+    </div>
   </template>
   <dialog id="details" aria-labelledby="detail-title">
     <div class="dialog-header">
@@ -126,6 +153,24 @@
       <form method="dialog"><button type="submit" class="button">Close</button></form>
     </div>
     <div id="detail-content" class="dialog-content"></div>
+  </dialog>
+  <dialog id="delete-dialog" aria-labelledby="delete-title">
+    <div class="dialog-header">
+      <h2 id="delete-title">Delete AWS resource</h2>
+      <button id="delete-close" type="button" class="button">Cancel</button>
+    </div>
+    <form id="delete-form" class="dialog-content delete-form">
+      <div id="delete-target"></div>
+      <p id="delete-instructions">Type <code id="delete-identifier"></code> to confirm.</p>
+      <label class="field"><span>Confirmation identifier</span>
+        <input id="delete-confirmation" type="text" aria-describedby="delete-instructions delete-validation" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      </label>
+      <p id="delete-validation" class="scan-status" role="status"></p>
+      <p id="delete-error" class="notice delete-error" role="alert" hidden></p>
+      <div class="delete-buttons">
+        <button id="delete-submit" class="button danger" type="submit" disabled>Delete resource</button>
+      </div>
+    </form>
   </dialog>
 
   <script id="inventory-data" type="application/json">__INVENTORY_DATA__</script>

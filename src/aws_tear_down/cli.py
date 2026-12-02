@@ -52,14 +52,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--max-workers", type=int, help="Maximum number of concurrent collectors."
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--html",
         type=Path,
         metavar="PATH",
         help="Also save a standalone HTML inventory report to this path.",
     )
 
+    mode.add_argument(
+        "--web", action="store_true", help="Open the local interactive dashboard."
+    )
+    parser.add_argument(
+        "--port", type=int, help="Local port for --web (default: automatic)."
+    )
+    parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Print the --web URL without opening a browser.",
+    )
+
     options = vars(parser.parse_args(argv))
+    web = options.pop("web", False)
+    port = options.pop("port", None)
+    no_open = options.pop("no_open", False)
+    if web:
+        from ._web import serve_dashboard
+
+        if port is not None and not 0 <= port <= 65535:
+            parser.error("--port must be between 0 and 65535.")
+        try:
+            preferred_profile = options.pop("profile_name", None)
+            serve_dashboard(
+                options,
+                preferred_profile=preferred_profile,
+                port=port or 0,
+                open_browser=not no_open,
+            )
+        except (OSError, OverflowError) as error:
+            print(f"Could not start the dashboard. {error}", file=sys.stderr)
+            return 1
+        return 0
+    if port is not None or no_open:
+        parser.error("--port and --no-open require --web.")
+
     report_path = options.pop("html", None)
     if report_path is not None:
         try:
