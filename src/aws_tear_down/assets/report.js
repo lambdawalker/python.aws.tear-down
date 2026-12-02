@@ -7,12 +7,15 @@
   const ui = Object.fromEntries([
     "open-file", "file", "import-error", "welcome", "dashboard", "heading", "sample", "account",
     "resource-count", "type-count", "region-count", "issues", "filters", "search",
-    "type", "region", "sort", "from", "through", "date-state", "result-count",
+    "type", "region", "sort", "from", "through", "date-state", "result-count", "results-heading",
+    "selection", "selection-count", "select-page", "clear-selection", "delete-selection", "delete-results",
+    "delete-results-title", "delete-results-summary", "delete-results-list", "dismiss-delete-results", "rescan-delete-results",
     "cards", "card", "empty", "empty-message", "pagination", "previous", "page",
     "next", "details", "detail-title", "detail-content", "resource-actions",
     "local-scan", "scan-controls", "aws-profile", "scan", "reload-profiles", "scan-status",
-    "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-close", "delete-form",
-    "delete-target", "delete-identifier", "delete-confirmation", "delete-validation", "delete-error", "delete-submit",
+    "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-title", "delete-close", "delete-form",
+    "delete-target", "delete-identifier", "delete-confirmation", "delete-confirmation-label", "delete-validation",
+    "delete-error", "delete-submit",
   ].map((id) => [id, byId(id)]));
   const number = new Intl.NumberFormat("en");
   const date = new Intl.DateTimeFormat("en", {
@@ -20,6 +23,11 @@
   });
   const compare = new Intl.Collator("en", { numeric: true, sensitivity: "base" }).compare;
   const regionLabels = new Map([["@global", "Global"], ["@unknown", "Unknown region"]]);
+  const regionLabel = (region) => regionLabels.get(region) ?? region;
+  const deletionLabels = new Map([
+    ["requested", "Deletion requested"], ["failed", "Failed"],
+    ["unverified", "Unverified"], ["skipped", "Skipped"],
+  ]);
 
   // Original, compact line symbols for service families.
   const glyphs = {
@@ -51,6 +59,8 @@
 
   let report = null;
   let resources = [];
+  let visibleCards = [];
+  const selection = new Set();
   let currentPage = 0;
   let importVersion = 0;
   let profilesReady = false;
@@ -92,11 +102,11 @@
     const deletion = live && row.delete && ["id", "confirmation", "effect"].every((key) =>
       typeof row.delete[key] === "string" && row.delete[key] !== "") ? row.delete : null;
     return {
-      arn, icon, name, region, type, created, deletion, deletionMessage: null,
+      arn, icon, name, region, type, created, deletion, deletionResult: null,
       day: created ? created.toISOString().slice(0, 10) : "",
       id: row.resource_id,
       sources: Array.isArray(row.sources) ? row.sources.filter((source) => typeof source === "string") : [],
-      searchable: [name, type, row.resource_id, arn, regionLabels.get(region) ?? region].join(" ").toLowerCase(),
+      searchable: [name, type, row.resource_id, arn, regionLabel(region)].join(" ").toLowerCase(),
     };
   }
 
@@ -107,6 +117,16 @@
     }
   }
 
+  function setRegionOptions() {
+    const counts = new Map();
+    for (const { region } of resources) counts.set(region, (counts.get(region) ?? 0) + 1);
+    setOptions(ui.region, counts.keys(), regionLabel);
+    ui.region.options[0].textContent = `All regions (${number.format(resources.length)})`;
+    for (const option of Array.from(ui.region.options).slice(1)) {
+      option.textContent = `${regionLabel(option.value)} (${number.format(counts.get(option.value))})`;
+    }
+  }
+
   function useReport(inventory, scan = null) {
     const nextReport = validate(inventory);
     const nextResources = nextReport.resources.map((row) => normalize(row, scan !== null));
@@ -114,9 +134,12 @@
     resources = nextResources;
     liveScan = scan;
     scanValid = scan !== null;
+    selection.clear();
+    ui["delete-results"].hidden = true;
+    ui["delete-results-list"].replaceChildren();
     const types = resources.map((item) => item.type);
     setOptions(ui.type, types);
-    setOptions(ui.region, resources.map((item) => item.region), (region) => regionLabels.get(region) ?? region);
+    setRegionOptions();
     ui.account.textContent = report.account_id;
     ui["scan-context"].hidden = !liveScan;
     ui["scan-profile"].textContent = liveScan ? profileLabel(liveScan.profile) : "";
@@ -148,7 +171,7 @@
     } else if (sort === "type-asc" || sort === "type-desc") {
       order = compare(a.type, b.type) * (sort === "type-desc" ? -1 : 1);
     } else if (sort === "region") {
-      order = compare(regionLabels.get(a.region) ?? a.region, regionLabels.get(b.region) ?? b.region);
+      order = compare(regionLabel(a.region), regionLabel(b.region));
     }
     return order || compare(a.name, b.name) || compare(a.type, b.type) || compare(a.id, b.id);
   }
@@ -172,7 +195,9 @@
     currentPage = Math.min(currentPage, pages - 1);
     const start = currentPage * PAGE_SIZE;
     const end = Math.min(start + PAGE_SIZE, matches.length);
-    ui.cards.replaceChildren(...matches.slice(start, end).map(makeCard));
+    visibleCards = matches.slice(start, end).map(makeCard);
+    ui.cards.replaceChildren(...visibleCards.map(({ element }) => element));
+    updateSelectionControls();
     ui.empty.hidden = matches.length !== 0;
     ui["empty-message"].textContent = reversed ? "The start date must be on or before the end date." :
       resources.length ? "Change the filters to see more resources." : "This inventory contains no resources.";
@@ -202,20 +227,30 @@
   }
 
   function makeCard(item) {
-    const card = ui.card.content.firstElementChild.cloneNode(true);
+    const element = ui.card.content.firstElementChild.cloneNode(true);
+    const card = element.querySelector(".card");
+    const checkbox = element.querySelector(".resource-select");
+    const badge = card.querySelector(".card-deletion-status");
     const name = card.querySelector(".card-name");
     const created = card.querySelector(".card-date");
     name.textContent = item.name;
     name.title = item.name;
     card.querySelector(".card-type").textContent = item.type;
-    card.querySelector(".card-region").textContent = regionLabels.get(item.region) ?? item.region;
+    card.querySelector(".card-region").textContent = regionLabel(item.region);
     created.textContent = item.created ? date.format(item.created) : "Unknown date";
     if (item.created) created.dateTime = item.created.toISOString();
     else created.classList.add("unknown");
-    card.querySelector(".card-requested").hidden = item.deletionMessage === null;
     iconFor(card.querySelector(".service-icon"), item.icon);
-    card.addEventListener("click", () => openResource(item, card));
-    return card;
+    card.addEventListener("click", () => openResource(item));
+    checkbox.setAttribute("aria-label", `Select ${item.id}`);
+    checkbox.addEventListener("change", () => {
+      if (!deleteBusy && canDelete(item, liveScan)) {
+        if (checkbox.checked) selection.add(item);
+        else selection.delete(item);
+      }
+      updateSelectionControls();
+    });
+    return { item, element, card, checkbox, badge };
   }
 
   function showDetails(title, ...body) {
@@ -238,17 +273,17 @@
     return details;
   }
 
-  function openResource(item, card) {
+  function openResource(item) {
     const details = detailList([
       ["Resource type", item.type],
-      ["Region", regionLabels.get(item.region) ?? item.region],
+      ["Region", regionLabel(item.region)],
       ["Created (UTC)", item.created ? item.created.toISOString() : "Unknown"],
       ["Resource ID", item.id],
       ["ARN", item.arn],
       ["Sources", item.sources.join(", ")],
     ]);
     const scan = liveScan;
-    if (item.deletionMessage === null && !canDelete(item, scan)) {
+    if (item.deletionResult === null && !canDelete(item, scan)) {
       showDetails(item.name, details);
       return;
     }
@@ -259,17 +294,16 @@
     const result = actions.querySelector(".deletion-result");
     const status = actions.querySelector(".deletion-status");
     const message = actions.querySelector(".deletion-message");
-    function showRequested() {
+    function showResult() {
       deleteButton.hidden = true;
       result.hidden = false;
-      status.textContent = "Deletion requested";
-      message.textContent = item.deletionMessage;
-      message.hidden = !item.deletionMessage;
+      status.textContent = deletionLabels.get(item.deletionResult.status);
+      message.textContent = item.deletionResult.message;
+      message.hidden = !item.deletionResult.message;
     }
-    if (item.deletionMessage !== null) showRequested();
-    deleteButton.addEventListener("click", () => confirmDeletion(item, scan, () => {
-      card.querySelector(".card-requested").hidden = false;
-      showRequested();
+    if (item.deletionResult !== null) showResult();
+    deleteButton.addEventListener("click", () => confirmDeletion([item], scan, () => {
+      showResult();
       rescan.focus();
     }));
     rescan.addEventListener("click", () => {
@@ -331,7 +365,9 @@
       throw new Error("The local AWS Inventory server returned an unreadable response.");
     }
     if (!response.ok) {
-      throw new Error(payload?.error || "The local AWS Inventory server could not complete the request.");
+      const error = new Error(payload?.error || "The local AWS Inventory server could not complete the request.");
+      error.status = response.status;
+      throw error;
     }
     return payload;
   }
@@ -349,11 +385,14 @@
   function updateScanControls() {
     const profile = selectedProfile();
     const rescan = liveScan && liveScan.profile === profile;
-    ui["aws-profile"].disabled = scanBusy || !profilesReady;
-    ui.scan.disabled = scanBusy || !profilesReady || profile === undefined;
+    const busy = scanBusy || deleteBusy;
+    ui["aws-profile"].disabled = busy || !profilesReady;
+    ui.scan.disabled = busy || !profilesReady || profile === undefined;
     ui.scan.textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
-    ui["open-file"].disabled = scanBusy;
+    ui["open-file"].disabled = busy;
+    ui["rescan-delete-results"].disabled = busy || !profilesReady || !rescan;
     ui["scan-controls"].setAttribute("aria-busy", String(scanBusy));
+    updateSelectionControls();
   }
 
   async function loadProfiles() {
@@ -386,6 +425,7 @@
     importVersion += 1;
     scanBusy = true;
     scanValid = false;
+    selection.clear();
     ui["import-error"].hidden = true;
     ui["scan-error"].hidden = true;
     ui["scan-status"].textContent = `Scanning with ${profileLabel(profile)}…`;
@@ -408,40 +448,99 @@
     }
   }
 
-  function canDelete(item, scan) {
+  function canUseScan(scan) {
     return Boolean(localToken && scan && scan === liveScan && scanValid && !scanBusy &&
-      selectedProfile() === scan.profile && item.deletion && item.deletionMessage === null);
+      selectedProfile() === scan.profile);
+  }
+
+  function deletionAvailable(item) {
+    return item.deletion !== null && item.deletionResult === null;
+  }
+
+  function canDelete(item, scan) {
+    return canUseScan(scan) && deletionAvailable(item);
+  }
+
+  function updateSelectionControls() {
+    const active = canUseScan(liveScan);
+    let pageHasUnselected = false;
+    for (const { item, element, checkbox, badge } of visibleCards) {
+      const selectable = active && deletionAvailable(item);
+      const checked = selectable && selection.has(item);
+      element.classList.toggle("selectable", selectable);
+      element.classList.toggle("selected", checked);
+      checkbox.parentElement.hidden = !selectable;
+      checkbox.disabled = !selectable || deleteBusy;
+      checkbox.checked = checked;
+      badge.hidden = item.deletionResult === null;
+      badge.textContent = deletionLabels.get(item.deletionResult?.status) ?? "";
+      if (selectable && !checked) pageHasUnselected = true;
+    }
+    ui.selection.hidden = !active || !resources.some(deletionAvailable);
+    ui["selection-count"].textContent = `${number.format(selection.size)} selected`;
+    ui["select-page"].disabled = deleteBusy || !pageHasUnselected;
+    ui["clear-selection"].disabled = deleteBusy || selection.size === 0;
+    ui["delete-selection"].disabled = deleteBusy || selection.size === 0;
   }
 
   function updateDeleteControls() {
+    if (!pendingDeletion) return;
     const input = ui["delete-confirmation"];
-    const value = input.value;
-    const matches = value === pendingDeletion.item.deletion.confirmation;
-    input.disabled = deleteBusy;
+    const { items, scan, confirmation } = pendingDeletion;
+    const available = items.every((item) => canDelete(item, scan));
+    const matches = input.value === confirmation;
+    input.disabled = deleteBusy || !available;
     ui["delete-close"].disabled = deleteBusy;
-    ui["delete-submit"].disabled = deleteBusy || !matches;
-    ui["delete-submit"].textContent = deleteBusy ? "Sending request…" : "Delete resource";
-    const message = deleteBusy ? "Sending the deletion request to AWS…" :
-      matches ? "Identifier matches." : value ? "Enter the identifier exactly as shown." : "";
+    ui["delete-submit"].disabled = deleteBusy || !available || !matches;
+    ui["delete-submit"].textContent = deleteBusy ? "Sending request…" : items.length === 1 ?
+      "Delete resource" : `Delete ${number.format(items.length)} resources`;
+    const message = deleteBusy ? "Sending deletion requests to AWS…" : !available ? "" :
+      matches ? "Confirmation matches." : input.value ? "Enter the confirmation exactly as shown." : "";
     if (ui["delete-validation"].textContent !== message) ui["delete-validation"].textContent = message;
   }
 
-  function confirmDeletion(item, scan, onAccepted) {
-    if (deleteBusy || !canDelete(item, scan)) return;
-    pendingDeletion = { item, scan, onAccepted };
-    ui["delete-target"].replaceChildren(detailList([
-      ["AWS account", scan.account],
-      ["AWS profile", profileLabel(scan.profile)],
+  function deletionTarget(item) {
+    return [
+      ["Resource ID", item.id],
+      ["Resource type", item.type],
       ["ARN", item.arn || "Unavailable"],
-      ["Region", regionLabels.get(item.region) ?? item.region],
+      ["Region", regionLabel(item.region)],
       ["Effect", item.deletion.effect],
-    ]));
-    ui["delete-identifier"].textContent = item.deletion.confirmation;
+    ];
+  }
+
+  function confirmDeletion(items, scan, onAccepted = null) {
+    if (deleteBusy || ui["delete-dialog"].open || !items.length || !items.every((item) => canDelete(item, scan))) {
+      return false;
+    }
+    const batch = items.length > 1;
+    const confirmation = batch ? `DELETE ${items.length}` : items[0].deletion.confirmation;
+    pendingDeletion = { items, scan, onAccepted, confirmation };
+    const scope = [["AWS account", scan.account], ["AWS profile", profileLabel(scan.profile)]];
+    const target = ui["delete-target"];
+    if (batch) {
+      const list = document.createElement("ul");
+      list.className = "deletion-list";
+      list.tabIndex = 0;
+      list.setAttribute("aria-label", "Resources to delete");
+      for (const item of items) {
+        const row = document.createElement("li");
+        row.append(detailList(deletionTarget(item)));
+        list.append(row);
+      }
+      target.replaceChildren(detailList(scope), list);
+    } else {
+      target.replaceChildren(detailList([...scope, ...deletionTarget(items[0])]));
+    }
+    ui["delete-title"].textContent = batch ? `Delete ${number.format(items.length)} AWS resources` : "Delete AWS resource";
+    ui["delete-identifier"].textContent = confirmation;
+    ui["delete-confirmation-label"].textContent = batch ? "Confirmation phrase" : "Confirmation identifier";
     ui["delete-confirmation"].value = "";
     ui["delete-error"].hidden = true;
     updateDeleteControls();
     ui["delete-dialog"].showModal();
     ui["delete-confirmation"].focus();
+    return true;
   }
 
   function closeDeletion() {
@@ -450,35 +549,119 @@
     ui["delete-dialog"].close();
   }
 
-  async function deleteResource(event) {
-    event.preventDefault();
-    if (deleteBusy || !pendingDeletion || !ui["delete-dialog"].open) return;
-    const { item, scan, onAccepted } = pendingDeletion;
-    const confirmation = ui["delete-confirmation"].value;
-    if (!canDelete(item, scan) || confirmation !== item.deletion.confirmation) return;
-    deleteBusy = true;
-    ui["delete-error"].hidden = true;
-    updateDeleteControls();
-    try {
+  async function requestDeletions(items, scan, confirmation) {
+    if (items.length === 1) {
+      const [item] = items;
       const result = await inventoryRequest("/api/delete", {
         scan_id: scan.id,
         resource_id: item.deletion.id,
         confirmation,
       });
-      item.deletionMessage = typeof result?.message === "string" ? result.message : "";
+      const message = typeof result?.message === "string" ? result.message : "";
+      return { outcomes: [{ item, status: "requested", message }], requiresScan: false };
+    }
+
+    const result = await inventoryRequest("/api/delete-batch", {
+      scan_id: scan.id,
+      resource_ids: items.map((item) => item.deletion.id),
+      confirmation,
+    });
+    const error = "The local AWS Inventory server returned incomplete deletion results. Rescan to check the resources.";
+    if (!Array.isArray(result?.results) || result.results.length !== items.length || typeof result.requires_scan !== "boolean") {
+      throw new Error(error);
+    }
+    const byId = new Map(result.results.map((outcome) => [outcome?.resource_id, outcome]));
+    const outcomes = items.map((item) => {
+      const outcome = byId.get(item.deletion.id);
+      if (!deletionLabels.has(outcome?.status) || typeof outcome.message !== "string") throw new Error(error);
+      return { item, status: outcome.status, message: outcome.message };
+    });
+    return { outcomes, requiresScan: result.requires_scan };
+  }
+
+  function showDeletionResults(outcomes, requiresScan) {
+    const counts = new Map();
+    const rows = outcomes.map(({ item, status, message }) => {
+      counts.set(status, (counts.get(status) ?? 0) + 1);
+      const row = document.createElement("li");
+      const line = document.createElement("div");
+      line.className = "delete-result-line";
+      const resource = document.createElement("strong");
+      resource.textContent = `${item.id} · ${regionLabel(item.region)}`;
+      const label = document.createElement("span");
+      label.className = "badge";
+      label.textContent = deletionLabels.get(status);
+      line.append(resource, label);
+      row.append(line);
+      if (message) {
+        const description = document.createElement("p");
+        description.className = "delete-result-message";
+        description.textContent = message;
+        row.append(description);
+      }
+      return row;
+    });
+    const summary = Array.from(deletionLabels)
+      .filter(([status]) => counts.has(status))
+      .map(([status, label]) => `${number.format(counts.get(status))} ${label.toLowerCase()}`);
+    ui["delete-results-list"].replaceChildren(...rows);
+    ui["delete-results"].hidden = false;
+    ui["delete-results-summary"].textContent = `${summary.join(", ")}.${requiresScan ? " Rescan to continue." : ""}`;
+    ui["delete-results-title"].focus();
+  }
+
+  async function submitDeletion(event) {
+    event.preventDefault();
+    if (deleteBusy || !pendingDeletion || !ui["delete-dialog"].open) return;
+    const { items, scan, onAccepted, confirmation } = pendingDeletion;
+    if (ui["delete-confirmation"].value !== confirmation || !items.every((item) => canDelete(item, scan))) return;
+    deleteBusy = true;
+    ui["delete-error"].hidden = true;
+    updateDeleteControls();
+    updateScanControls();
+    let result;
+    try {
+      result = await requestDeletions(items, scan, confirmation);
+      for (const { item, status, message } of result.outcomes) {
+        if (status === "requested" || status === "unverified") item.deletionResult = { status, message };
+        selection.delete(item);
+      }
+      if (result.requiresScan) {
+        scanValid = false;
+        selection.clear();
+      }
     } catch (error) {
+      if (items.length > 1 && error.status === 409) {
+        scanValid = false;
+        selection.clear();
+      }
       ui["delete-error"].textContent = error.message;
       ui["delete-error"].hidden = false;
     } finally {
       deleteBusy = false;
       updateDeleteControls();
+      updateScanControls();
     }
-    if (item.deletionMessage !== null) {
+    if (result) {
       closeDeletion();
-      onAccepted();
-    } else {
+      if (onAccepted) onAccepted();
+      else showDeletionResults(result.outcomes, result.requiresScan);
+    } else if (scanValid) {
       ui["delete-confirmation"].focus();
+    } else {
+      ui["delete-close"].focus();
     }
+  }
+
+  function deleteShortcut(event) {
+    if (event.key !== "Delete" || event.repeat || event.defaultPrevented || event.isComposing ||
+        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || ui.details.open || ui["delete-dialog"].open) return;
+    const target = event.target;
+    if (target instanceof Element && (target.isContentEditable ||
+        target.closest('input:not([type="checkbox"]), textarea, select, [role="textbox"]'))) return;
+    const focused = visibleCards.find(({ card, checkbox }) => card === target || checkbox === target);
+    const items = selection.size ? [...selection] : focused ? [focused.item] : [];
+    if (confirmDeletion(items, liveScan)) event.preventDefault();
   }
 
   ui.filters.addEventListener("submit", (event) => event.preventDefault());
@@ -531,6 +714,7 @@
   if (localToken) {
     ui["local-scan"].hidden = false;
     ui["aws-profile"].addEventListener("change", () => {
+      selection.clear();
       ui["scan-error"].hidden = true;
       ui["scan-status"].textContent = liveScan && selectedProfile() !== liveScan.profile ?
         "Scan with the selected profile to refresh the inventory." : "";
@@ -538,13 +722,31 @@
     });
     ui.scan.addEventListener("click", scanResources);
     ui["reload-profiles"].addEventListener("click", loadProfiles);
+    ui["select-page"].addEventListener("click", () => {
+      if (deleteBusy || !canUseScan(liveScan)) return;
+      for (const { item } of visibleCards) {
+        if (deletionAvailable(item)) selection.add(item);
+      }
+      updateSelectionControls();
+    });
+    ui["clear-selection"].addEventListener("click", () => {
+      selection.clear();
+      updateSelectionControls();
+    });
+    ui["delete-selection"].addEventListener("click", () => confirmDeletion([...selection], liveScan));
+    ui["dismiss-delete-results"].addEventListener("click", () => {
+      ui["delete-results"].hidden = true;
+      ui["results-heading"].focus();
+    });
+    ui["rescan-delete-results"].addEventListener("click", scanResources);
     ui["delete-close"].addEventListener("click", closeDeletion);
     ui["delete-dialog"].addEventListener("cancel", (event) => {
       event.preventDefault();
       closeDeletion();
     });
     ui["delete-confirmation"].addEventListener("input", updateDeleteControls);
-    ui["delete-form"].addEventListener("submit", deleteResource);
+    ui["delete-form"].addEventListener("submit", submitDeletion);
+    document.addEventListener("keydown", deleteShortcut);
     loadProfiles();
   }
 })();

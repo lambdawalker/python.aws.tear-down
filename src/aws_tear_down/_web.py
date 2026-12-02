@@ -23,6 +23,8 @@ from .inventory import InventoryError, list_resources
 _LOOPBACK = "127.0.0.1"
 _TOKEN_HEADER = "X-AWS-Inventory-Token"
 _MAX_BODY = 16_384
+_DELETE_REQUESTED = "Scan again to check the resource."
+_RESOURCE_UNAVAILABLE = "This resource is unavailable for deletion. Scan again."
 
 
 @dataclass
@@ -39,6 +41,21 @@ class _RequestError(Exception):
     def __init__(self, status: HTTPStatus, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+class _UnverifiedDeletion(_RequestError):
+    """AWS may have applied the deletion even though the response failed."""
+
+
+def _aws_error_message(method: str, error: Exception) -> str:
+    issue = aws_issue("dashboard", None, method, error)
+    # Do not respond with raw request data from SDK transport errors.
+    message = (
+        issue.message
+        if isinstance(error, ClientError)
+        else "Check your AWS profile and credentials."
+    )
+    return f"{issue.code}. {message}"
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -131,35 +148,111 @@ class DashboardServer(ThreadingHTTPServer):
         ):
             raise _RequestError(HTTPStatus.BAD_REQUEST, "Invalid deletion request.")
 
-        scan = self.active
-        if scan is None or data["scan_id"] != scan.id:
-            raise _RequestError(
-                HTTPStatus.CONFLICT, "Scan again to select a current resource."
-            )
+        scan = self._active_scan(data["scan_id"])
         key = data["resource_id"]
         action = scan.actions.get(key)
         if action is None:
-            raise _RequestError(
-                HTTPStatus.CONFLICT,
-                "This resource is unavailable for deletion. Scan again.",
-            )
+            raise _RequestError(HTTPStatus.CONFLICT, _RESOURCE_UNAVAILABLE)
         if data["confirmation"] != action.confirmation:
             raise _RequestError(
                 HTTPStatus.BAD_REQUEST, "The confirmation does not match the resource."
             )
 
-        identity = client(scan.session, "sts", scan.home_region).get_caller_identity()
-        if identity.get("Account") != scan.account_id or identity.get("Arn", "").split(
-            ":", 2
-        )[:2] != ["arn", scan.partition]:
+        self._check_identity(scan)
+        self._request_deletion(scan, key)
+        return {"message": _DELETE_REQUESTED}
+
+    def delete_batch(self, data: dict[str, Any]) -> dict[str, Any]:
+        keys = data.get("resource_ids")
+        if (
+            set(data) != {"scan_id", "resource_ids", "confirmation"}
+            or not isinstance(data["scan_id"], str)
+            or not isinstance(data["confirmation"], str)
+            or not isinstance(keys, list)
+            or len(keys) < 2
+            or any(not isinstance(key, str) for key in keys)
+            or len(set(keys)) != len(keys)
+        ):
+            raise _RequestError(
+                HTTPStatus.BAD_REQUEST, "Invalid batch deletion request."
+            )
+
+        scan = self._active_scan(data["scan_id"])
+        if any(key not in scan.actions for key in keys):
+            raise _RequestError(HTTPStatus.CONFLICT, _RESOURCE_UNAVAILABLE)
+        if data["confirmation"] != f"DELETE {len(keys)}":
+            raise _RequestError(
+                HTTPStatus.BAD_REQUEST,
+                "The confirmation does not match the number of selected resources.",
+            )
+
+        results = []
+        for key in keys:
+            try:
+                self._check_identity(scan)
+            except _RequestError as error:
+                if not results:
+                    self.active = None
+                    raise
+                status, message = "skipped", str(error)
+            else:
+                try:
+                    self._request_deletion(scan, key)
+                except _UnverifiedDeletion as error:
+                    status, message = "unverified", str(error)
+                except _RequestError as error:
+                    status, message = "failed", str(error)
+                except ClientError as error:
+                    status, message = "failed", _aws_error_message("POST", error)
+                else:
+                    status, message = "requested", _DELETE_REQUESTED
+
+            results.append({"resource_id": key, "status": status, "message": message})
+            if status in {"skipped", "unverified"}:
+                self.active = None
+                results.extend(
+                    {
+                        "resource_id": remaining,
+                        "status": "skipped",
+                        "message": "Scan again before requesting deletion.",
+                    }
+                    for remaining in keys[len(results) :]
+                )
+                return {"results": results, "requires_scan": True}
+
+        return {"results": results, "requires_scan": False}
+
+    def _active_scan(self, scan_id: str) -> _Scan:
+        scan = self.active
+        if scan is None or scan_id != scan.id:
+            raise _RequestError(
+                HTTPStatus.CONFLICT, "Scan again to select a current resource."
+            )
+        return scan
+
+    def _check_identity(self, scan: _Scan) -> None:
+        try:
+            sts = client(scan.session, "sts", scan.home_region)
+            identity = sts.get_caller_identity()
+        except AWS_ERRORS as error:
+            raise _RequestError(
+                HTTPStatus.BAD_GATEWAY, _aws_error_message("POST", error)
+            ) from error
+        arn = identity.get("Arn")
+        if (
+            identity.get("Account") != scan.account_id
+            or not isinstance(arn, str)
+            or arn.split(":", 2)[:2] != ["arn", scan.partition]
+        ):
             self.active = None
             raise _RequestError(
                 HTTPStatus.CONFLICT,
                 "The AWS account changed. Scan again before deleting.",
             )
 
+    def _request_deletion(self, scan: _Scan, key: str) -> None:
         try:
-            action.execute(scan.session)
+            scan.actions[key].execute(scan.session)
         except DeletionBlocked as error:
             raise _RequestError(HTTPStatus.CONFLICT, str(error)) from error
         except AWS_ERRORS as error:
@@ -171,12 +264,11 @@ class DashboardServer(ThreadingHTTPServer):
                     raise
             # AWS may have applied a request even if the response was lost.
             del scan.actions[key]
-            raise _RequestError(
+            raise _UnverifiedDeletion(
                 HTTPStatus.CONFLICT,
                 "Could not verify the AWS deletion response. Scan again to check the resource.",
             ) from error
         del scan.actions[key]
-        return {"message": "Scan again to check the resource."}
 
 
 class _DashboardRequest(BaseHTTPRequestHandler):
@@ -195,6 +287,11 @@ class _DashboardRequest(BaseHTTPRequestHandler):
 
     def _respond(self, method: str) -> None:
         server = cast(DashboardServer, self.server)
+        post_operations = {
+            "/api/scan": server.scan,
+            "/api/delete": server.delete,
+            "/api/delete-batch": server.delete_batch,
+        }
         try:
             if self.headers.get_all("Host") != [server.authority]:
                 raise _RequestError(HTTPStatus.FORBIDDEN, "Invalid dashboard host.")
@@ -205,17 +302,14 @@ class _DashboardRequest(BaseHTTPRequestHandler):
             self._authorize(server, method)
             if method == "GET" and self.path == "/api/profiles":
                 result = server.profiles()
-            elif method == "POST" and self.path in {"/api/scan", "/api/delete"}:
+            elif method == "POST" and self.path in post_operations:
                 data = self._read_json()
                 if not server.lock.acquire(blocking=False):
                     raise _RequestError(
                         HTTPStatus.CONFLICT, "Wait for the current operation to finish."
                     )
                 try:
-                    operation = (
-                        server.scan if self.path == "/api/scan" else server.delete
-                    )
-                    result = operation(data)
+                    result = post_operations[self.path](data)
                 finally:
                     server.lock.release()
             else:
@@ -225,15 +319,8 @@ class _DashboardRequest(BaseHTTPRequestHandler):
         except (InventoryError, ValueError) as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
         except AWS_ERRORS as error:
-            issue = aws_issue("dashboard", None, method, error)
-            # Do not respond with raw request data from SDK transport errors.
-            message = (
-                issue.message
-                if isinstance(error, ClientError)
-                else "Check your AWS profile and credentials."
-            )
             self._send_json(
-                HTTPStatus.BAD_GATEWAY, {"error": f"{issue.code}. {message}"}
+                HTTPStatus.BAD_GATEWAY, {"error": _aws_error_message(method, error)}
             )
         else:
             self._send_json(HTTPStatus.OK, result)
