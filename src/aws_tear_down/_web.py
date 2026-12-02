@@ -16,6 +16,7 @@ from botocore.exceptions import ClientError
 from botocore.session import get_session
 
 from ._delete import DeleteAction, DeletionBlocked, deletion_action
+from ._permissions import check_delete_permissions
 from ._report import render_html
 from ._scan import AWS_ERRORS, aws_issue, client
 from .inventory import InventoryError, list_resources
@@ -38,9 +39,12 @@ class _Scan:
 
 
 class _RequestError(Exception):
-    def __init__(self, status: HTTPStatus, message: str) -> None:
+    def __init__(
+        self, status: HTTPStatus, message: str, *, requires_scan: bool = False
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.requires_scan = requires_scan
 
 
 class _UnverifiedDeletion(_RequestError):
@@ -142,6 +146,27 @@ class DashboardServer(ThreadingHTTPServer):
         report["profile"] = profile
         return report
 
+    def delete_permissions(self, data: dict[str, Any]) -> dict[str, Any]:
+        if set(data) != {"scan_id"} or not isinstance(data["scan_id"], str):
+            raise _RequestError(
+                HTTPStatus.BAD_REQUEST, "Invalid delete permission check request."
+            )
+
+        scan = self._active_scan(data["scan_id"])
+        caller_arn = self._check_identity(scan)
+        decisions, message = check_delete_permissions(
+            scan.session, caller_arn, scan.actions, home_region=scan.home_region
+        )
+        response: dict[str, Any] = {
+            "results": [
+                {"resource_id": key, "status": status}
+                for key, status in decisions.items()
+            ]
+        }
+        if message is not None:
+            response["message"] = message
+        return response
+
     def delete(self, data: dict[str, Any]) -> dict[str, str]:
         if set(data) != {"scan_id", "resource_id", "confirmation"} or any(
             not isinstance(value, str) for value in data.values()
@@ -226,11 +251,13 @@ class DashboardServer(ThreadingHTTPServer):
         scan = self.active
         if scan is None or scan_id != scan.id:
             raise _RequestError(
-                HTTPStatus.CONFLICT, "Scan again to select a current resource."
+                HTTPStatus.CONFLICT,
+                "Scan again to select a current resource.",
+                requires_scan=True,
             )
         return scan
 
-    def _check_identity(self, scan: _Scan) -> None:
+    def _check_identity(self, scan: _Scan) -> str:
         try:
             sts = client(scan.session, "sts", scan.home_region)
             identity = sts.get_caller_identity()
@@ -247,12 +274,14 @@ class DashboardServer(ThreadingHTTPServer):
             self.active = None
             raise _RequestError(
                 HTTPStatus.CONFLICT,
-                "The AWS account changed. Scan again before deleting.",
+                "The AWS account changed. Scan again before continuing.",
+                requires_scan=True,
             )
+        return arn
 
     def _request_deletion(self, scan: _Scan, key: str) -> None:
         try:
-            scan.actions[key].execute(scan.session)
+            scan.actions[key].execute(scan.session, home_region=scan.home_region)
         except DeletionBlocked as error:
             raise _RequestError(HTTPStatus.CONFLICT, str(error)) from error
         except AWS_ERRORS as error:
@@ -289,6 +318,7 @@ class _DashboardRequest(BaseHTTPRequestHandler):
         server = cast(DashboardServer, self.server)
         post_operations = {
             "/api/scan": server.scan,
+            "/api/delete-permissions": server.delete_permissions,
             "/api/delete": server.delete,
             "/api/delete-batch": server.delete_batch,
         }
@@ -315,7 +345,10 @@ class _DashboardRequest(BaseHTTPRequestHandler):
             else:
                 raise _RequestError(HTTPStatus.NOT_FOUND, "Unknown dashboard endpoint.")
         except _RequestError as error:
-            self._send_json(error.status, {"error": str(error)})
+            detail: dict[str, Any] = {"error": str(error)}
+            if error.requires_scan:
+                detail["requires_scan"] = True
+            self._send_json(error.status, detail)
         except (InventoryError, ValueError) as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
         except AWS_ERRORS as error:

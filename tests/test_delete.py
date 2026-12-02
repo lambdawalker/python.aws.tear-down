@@ -57,6 +57,9 @@ REPOSITORY = _resource(
     "app/worker__example",
     _arn("ecr", "repository/app/worker__example"),
 )
+ROLE_ID = "testhost.app-acceptance-role-a0e3a3c"
+ROLE_ARN = _arn("iam", f"role/{ROLE_ID}", region="")
+IAM_ROLE = _resource("IAM::Role", ROLE_ID, ROLE_ARN, region=None)
 
 
 @pytest.mark.parametrize(
@@ -186,6 +189,68 @@ def test_deletion_calls_one_native_api_with_exact_target(
 
 
 @pytest.mark.parametrize(
+    ("partition", "home_region", "role_path"),
+    [
+        ("aws", "us-west-2", ""),
+        ("aws-cn", "cn-northwest-1", "teams/qa+ops@example.com/"),
+        ("aws-us-gov", "us-gov-east-1", "service-role/"),
+    ],
+)
+def test_iam_role_deletion_uses_role_name_and_partition_home_region(
+    boto_session, partition, home_region, role_path
+):
+    arn = _arn("iam", f"role/{role_path}{ROLE_ID}", partition=partition, region="")
+    action = deletion_action(replace(IAM_ROLE, arn=arn), partition)
+    assert action is not None
+    assert action.confirmation == ROLE_ID
+    assert action.region is None
+    assert action.permission_targets == (("iam:DeleteRole", arn),)
+    aws = boto_session.client("iam", region_name=home_region)
+    with Stubber(aws) as stub:
+        stub.add_response("delete_role", {}, {"RoleName": ROLE_ID})
+        action.execute(_session_for(aws, "iam", home_region), home_region=home_region)
+        stub.assert_no_pending_responses()
+
+
+def test_role_deletion_returns_attachment_conflict_without_detaching(boto_session):
+    action = deletion_action(IAM_ROLE, "aws")
+    assert action is not None
+    aws = boto_session.client("iam", region_name=REGION)
+    with Stubber(aws) as stub:
+        stub.add_client_error(
+            "delete_role",
+            service_error_code="DeleteConflict",
+            http_status_code=409,
+            expected_params={"RoleName": ROLE_ID},
+        )
+        with pytest.raises(aws.exceptions.DeleteConflictException):
+            action.execute(_session_for(aws, "iam"), home_region=REGION)
+        stub.assert_no_pending_responses()
+
+
+def test_delete_permission_targets_use_service_authorization_arns():
+    dynamo = deletion_action(DYNAMO_TABLE, "aws")
+    assert dynamo is not None
+    assert dynamo.region == REGION
+    assert dynamo.permission_targets == (
+        ("dynamodb:DeleteTable", DYNAMO_ARN),
+        ("dynamodb:DescribeTable", DYNAMO_ARN),
+        (
+            "dynamodb:DescribeGlobalTable",
+            _arn("dynamodb", "global-table/example", region=""),
+        ),
+    )
+    log_group_arn = _arn("logs", "log-group:/aws/lambda/hello")
+    log_group = deletion_action(
+        _resource("Logs::LogGroup", "/aws/lambda/hello", log_group_arn), "aws"
+    )
+    assert log_group is not None
+    assert log_group.permission_targets == (
+        ("logs:DeleteLogGroup", log_group_arn),
+    )
+
+
+@pytest.mark.parametrize(
     "resource",
     [
         replace(LAMBDA_FUNCTION, sources=("config", "resource-explorer")),
@@ -208,6 +273,27 @@ def test_deletion_calls_one_native_api_with_exact_target(
         ),
         replace(LAMBDA_FUNCTION, arn=_arn("sns", "function:hello")),
         replace(LAMBDA_FUNCTION, resource_id="other-function"),
+        replace(IAM_ROLE, region=REGION),
+        replace(IAM_ROLE, sources=("resource-explorer",)),
+        replace(IAM_ROLE, arn=_arn("iam", f"role/{ROLE_ID}")),
+        replace(
+            IAM_ROLE,
+            arn=_arn("iam", f"role/{ROLE_ID}", account="111122223333", region=""),
+        ),
+        replace(
+            IAM_ROLE,
+            arn=_arn("iam", f"role/{ROLE_ID}", partition="aws-cn", region=""),
+        ),
+        replace(IAM_ROLE, arn=_arn("iam", f"role/invalid path/{ROLE_ID}", region="")),
+        replace(
+            IAM_ROLE,
+            arn=_arn("iam", f"role/aws-service-role/test.amazonaws.com/{ROLE_ID}", region=""),
+        ),
+        replace(
+            IAM_ROLE,
+            arn=_arn("iam", f"role/aws-reserved/sso.amazonaws.com/{ROLE_ID}", region=""),
+        ),
+        replace(IAM_ROLE, resource_id="other-role"),
         replace(S3_BUCKET, region=None),
         replace(
             S3_BUCKET,

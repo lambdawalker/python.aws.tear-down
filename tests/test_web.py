@@ -125,7 +125,8 @@ class FakeAWS:
         if resource.resource_type != "AWS::EC2::Volume":
             return None
 
-        def execute(session):
+        def execute(session, *, home_region):
+            assert home_region == REGION
             self.deletion_attempts.append(resource)
             error = self.deletion_errors.pop(resource, None)
             if error is not None:
@@ -210,6 +211,8 @@ def test_opening_dashboard_and_listing_profiles_do_not_scan(
         ("GET", "/api/profiles", {"Host": "127.0.0.1"}),
         ("POST", "/api/scan", {"Origin": None}),
         ("POST", "/api/scan", {"Origin": "http://127.0.0.1"}),
+        ("POST", "/api/delete-permissions", {TOKEN_HEADER: None}),
+        ("POST", "/api/delete-permissions", {"Origin": "https://example.test"}),
         ("POST", "/api/delete", {"Origin": "https://example.test"}),
         ("POST", "/api/delete", {TOKEN_HEADER: None}),
         ("POST", "/api/delete-batch", {"Origin": "https://example.test"}),
@@ -228,6 +231,9 @@ def test_api_rejects_untrusted_requests(dashboard, fake_aws, method, path, heade
         ("/api/scan", "{"),
         ("/api/scan", "null"),
         ("/api/scan", '{"profile": 1}'),
+        ("/api/delete-permissions", "{}"),
+        ("/api/delete-permissions", '{"scan_id": false}'),
+        ("/api/delete-permissions", '{"scan_id": "a", "resource_ids": []}'),
         ("/api/delete", "{}"),
         ("/api/delete", '{"scan_id": "a", "resource_id": "b", "confirmation": []}'),
     ],
@@ -253,6 +259,107 @@ def test_scan_returns_inventory_and_actions_for_requested_profile(dashboard, fak
     assert first_delete["confirmation"] == "us-east-1/vol-123"
     assert unsupported.pop("delete", None) is None
     assert result == json.loads(json.dumps(fake_aws.inventory.to_dict()))
+
+
+def test_permission_check_uses_only_the_active_scan_actions(
+    dashboard, fake_aws, monkeypatch
+):
+    old_scan = dashboard.scan("audit")
+    current_scan = dashboard.scan("cleanup")
+    payload = {"scan_id": current_scan["scan_id"]}
+    first, second = batch_payload(current_scan)["resource_ids"]
+    checked = []
+
+    def check(session, caller_arn, actions, *, home_region):
+        assert session is fake_aws.scans[-1][0]
+        assert caller_arn == fake_aws.identity["Arn"]
+        assert home_region == REGION
+        checked.append(list(actions))
+        decisions = {key: "allowed" if key == first else "denied" for key in actions}
+        return decisions, None
+
+    monkeypatch.setattr(_web, "check_delete_permissions", check)
+    status, body = dashboard.post(
+        "/api/delete-permissions", {"scan_id": old_scan["scan_id"]}
+    )
+    assert status == 409
+    assert json.loads(body)["requires_scan"] is True
+    assert fake_aws.identity_checks == checked == []
+
+    status, body = dashboard.post("/api/delete-permissions", payload)
+    assert status == 200, body
+    assert json.loads(body) == {
+        "results": [
+            {"resource_id": first, "status": "allowed"},
+            {"resource_id": second, "status": "denied"},
+        ]
+    }
+    assert checked == [[first, second]]
+    assert fake_aws.deletion_attempts == []
+
+    assert dashboard.post("/api/delete", delete_payload(current_scan))[0] == 200
+    status, body = dashboard.post("/api/delete-permissions", payload)
+    assert status == 200, body
+    assert json.loads(body)["results"] == [{"resource_id": second, "status": "denied"}]
+    assert checked == [[first, second], [second]]
+
+
+def test_permission_check_rejects_changed_aws_identity(
+    dashboard, fake_aws, monkeypatch
+):
+    scan = dashboard.scan("cleanup")
+    fake_aws.identity = {
+        "Account": "109876543210",
+        "Arn": "arn:aws:iam::109876543210:user/other",
+    }
+
+    def unexpected_check(*args, **kwargs):
+        pytest.fail("Simulation must not use credentials for another account")
+
+    monkeypatch.setattr(_web, "check_delete_permissions", unexpected_check)
+    status, body = dashboard.post(
+        "/api/delete-permissions", {"scan_id": scan["scan_id"]}
+    )
+    assert status == 409
+    error = json.loads(body)
+    assert "The AWS account changed." in error["error"]
+    assert error["requires_scan"] is True
+    assert dashboard.post("/api/delete", delete_payload(scan))[0] == 409
+    assert fake_aws.deletion_attempts == []
+
+
+def test_permission_check_shares_scan_and_delete_lock(dashboard, fake_aws, monkeypatch):
+    scan = dashboard.scan("cleanup")
+    payload = {"scan_id": scan["scan_id"]}
+    started, release = Event(), Event()
+
+    def blocked_check(session, caller_arn, actions, *, home_region):
+        started.set()
+        assert release.wait(timeout=5)
+        return {key: "unknown" for key in actions}, "Simulation unavailable."
+
+    monkeypatch.setattr(_web, "check_delete_permissions", blocked_check)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(dashboard.post, "/api/delete-permissions", payload)
+        try:
+            assert started.wait(timeout=5)
+            status, body = dashboard.post("/api/delete-permissions", payload)
+            assert status == 409
+            assert set(json.loads(body)) == {"error"}
+            assert dashboard.post("/api/scan", {"profile": "audit"})[0] == 409
+            assert dashboard.post("/api/delete", delete_payload(scan))[0] == 409
+            assert fake_aws.deletion_attempts == []
+        finally:
+            release.set()
+        status, body = pending.result()
+        assert status == 200, body
+        assert json.loads(body) == {
+            "results": [
+                {"resource_id": key, "status": "unknown"}
+                for key in batch_payload(scan)["resource_ids"]
+            ],
+            "message": "Simulation unavailable.",
+        }
 
 
 def test_delete_targets_one_active_scan_row_once(dashboard, fake_aws):
@@ -323,7 +430,7 @@ def test_failed_scan_reports_aws_error_and_invalidates_old_actions(
 
 
 def test_delete_reports_aws_rejection(dashboard, fake_aws, monkeypatch):
-    def fail_delete(session):
+    def fail_delete(session, *, home_region):
         raise ClientError({"Error": {"Code": "AccessDenied"}}, "DeleteVolume")
 
     def rejected_action(resource, *args, **kwargs):
@@ -386,7 +493,7 @@ def test_delete_reports_blocked_or_unverified_request(
 ):
     attempts = []
 
-    def fail_delete(session):
+    def fail_delete(session, *, home_region):
         attempts.append(session)
         raise failure
 
@@ -425,7 +532,10 @@ def test_delete_batch_preflights_every_resource_before_using_aws(dashboard, fake
     ):
         status, body = dashboard.post("/api/delete-batch", invalid_request)
         assert status == expected_status
-        assert set(json.loads(body)) == {"error"}
+        error = json.loads(body)
+        if invalid_request["scan_id"] == stale_scan["scan_id"]:
+            assert error.pop("requires_scan") is True
+        assert set(error) == {"error"}
 
     assert fake_aws.identity_checks == fake_aws.deletion_attempts == []
 

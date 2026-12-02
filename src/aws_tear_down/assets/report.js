@@ -13,6 +13,7 @@
     "cards", "card", "empty", "empty-message", "pagination", "previous", "page",
     "next", "details", "detail-title", "detail-content", "resource-actions",
     "local-scan", "scan-controls", "aws-profile", "scan", "reload-profiles", "scan-status",
+    "check-delete-permissions", "permission-status",
     "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-title", "delete-close", "delete-form",
     "delete-target", "delete-identifier", "delete-confirmation", "delete-confirmation-label", "delete-validation",
     "delete-error", "delete-submit",
@@ -27,6 +28,9 @@
   const deletionLabels = new Map([
     ["requested", "Deletion requested"], ["failed", "Failed"],
     ["unverified", "Unverified"], ["skipped", "Skipped"],
+  ]);
+  const permissionLabels = new Map([
+    ["allowed", "Policy allows"], ["denied", "Policy denied"], ["unknown", "Permission unverified"],
   ]);
 
   // Original, compact line symbols for service families.
@@ -69,6 +73,8 @@
   let scanValid = false;
   let pendingDeletion = null;
   let deleteBusy = false;
+  let permissionBusy = false;
+  let detailItem = null;
 
   function validate(inventory) {
     if (
@@ -102,7 +108,7 @@
     const deletion = live && row.delete && ["id", "confirmation", "effect"].every((key) =>
       typeof row.delete[key] === "string" && row.delete[key] !== "") ? row.delete : null;
     return {
-      arn, icon, name, region, type, created, deletion, deletionResult: null,
+      arn, icon, name, region, type, created, deletion, deletionResult: null, permission: null,
       day: created ? created.toISOString().slice(0, 10) : "",
       id: row.resource_id,
       sources: Array.isArray(row.sources) ? row.sources.filter((source) => typeof source === "string") : [],
@@ -135,6 +141,7 @@
     liveScan = scan;
     scanValid = scan !== null;
     selection.clear();
+    ui["permission-status"].textContent = "";
     ui["delete-results"].hidden = true;
     ui["delete-results-list"].replaceChildren();
     const types = resources.map((item) => item.type);
@@ -162,8 +169,13 @@
     render();
   }
 
-  function sortItems(a, b) {
-    const sort = ui.sort.value;
+  function deletionRank(item, active) {
+    if (!active || !hasDeleteAction(item)) return 3;
+    if (item.permission === "denied") return 2;
+    return item.permission === "allowed" ? 0 : 1;
+  }
+
+  function sortItems(a, b, sort, active) {
     let order = 0;
     if (sort === "newest" || sort === "oldest") {
       if ((a.created === null) !== (b.created === null)) return a.created === null ? 1 : -1;
@@ -172,6 +184,8 @@
       order = compare(a.type, b.type) * (sort === "type-desc" ? -1 : 1);
     } else if (sort === "region") {
       order = compare(regionLabel(a.region), regionLabel(b.region));
+    } else if (sort === "delete") {
+      order = deletionRank(a, active) - deletionRank(b, active);
     }
     return order || compare(a.name, b.name) || compare(a.type, b.type) || compare(a.id, b.id);
   }
@@ -182,6 +196,8 @@
     const minDay = ui.from.value;
     const maxDay = ui.through.value;
     const dateState = ui["date-state"].value;
+    const sort = ui.sort.value;
+    const active = canUseScan(liveScan);
     const reversed = minDay && maxDay && minDay > maxDay;
     const matches = reversed ? [] : resources.filter((item) =>
       (!ui.type.value || item.type === ui.type.value) &&
@@ -190,7 +206,7 @@
       (!minDay || (item.day && item.day >= minDay)) &&
       (!maxDay || (item.day && item.day <= maxDay)) &&
       terms.every((term) => item.searchable.includes(term))
-    ).sort(sortItems);
+    ).sort((a, b) => sortItems(a, b, sort, active));
     const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
     currentPage = Math.min(currentPage, pages - 1);
     const start = currentPage * PAGE_SIZE;
@@ -255,7 +271,7 @@
   function showDetails(title, ...body) {
     ui["detail-title"].textContent = title;
     ui["detail-content"].replaceChildren(...body);
-    ui.details.showModal();
+    if (!ui.details.open) ui.details.showModal();
   }
 
   function detailList(fields) {
@@ -273,6 +289,8 @@
   }
 
   function openResource(item) {
+    detailItem = item;
+    const scan = liveScan;
     const details = detailList([
       ["Resource type", item.type],
       ["Region", regionLabel(item.region)],
@@ -280,8 +298,8 @@
       ["Resource ID", item.id],
       ["ARN", item.arn],
       ["Sources", item.sources.join(", ")],
+      ["Delete availability", deletionAvailabilityLabel(item, canUseScan(scan))],
     ]);
-    const scan = liveScan;
     if (item.deletionResult === null && !canDelete(item, scan)) {
       showDetails(item.name, details);
       return;
@@ -296,6 +314,7 @@
     function showResult() {
       deleteButton.hidden = true;
       result.hidden = false;
+      rescan.disabled = permissionBusy;
       status.textContent = deletionLabels.get(item.deletionResult.status);
       message.textContent = item.deletionResult.message;
       message.hidden = !item.deletionResult.message;
@@ -318,6 +337,7 @@
   }
 
   function openCoverage() {
+    detailItem = null;
     const issues = Array.isArray(report.issues) ? report.issues.filter((issue) => issue && typeof issue === "object") : [];
     if (!issues.length) {
       const message = document.createElement("p");
@@ -366,6 +386,7 @@
     if (!response.ok) {
       const error = new Error(payload?.error || "The local AWS Inventory server could not complete the request.");
       error.status = response.status;
+      error.requiresScan = payload?.requires_scan === true;
       throw error;
     }
     return payload;
@@ -384,13 +405,19 @@
   function updateScanControls() {
     const profile = selectedProfile();
     const rescan = liveScan && liveScan.profile === profile;
-    const busy = scanBusy || deleteBusy;
+    const busy = scanBusy || deleteBusy || permissionBusy;
     ui["aws-profile"].disabled = busy || !profilesReady;
     ui.scan.disabled = busy || !profilesReady || profile === undefined;
     ui.scan.textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
     ui["open-file"].disabled = busy;
     ui["rescan-delete-results"].disabled = busy || !profilesReady || !rescan;
-    ui["scan-controls"].setAttribute("aria-busy", String(scanBusy));
+    ui["scan-controls"].setAttribute("aria-busy", String(scanBusy || permissionBusy));
+    const check = ui["check-delete-permissions"];
+    const active = canUseScan(liveScan);
+    check.hidden = !active || !resources.some(hasDeleteAction);
+    check.disabled = busy;
+    check.textContent = permissionBusy ? "Checking delete permissions…" : "Check delete permissions";
+    ui["permission-status"].hidden = !rescan || scanBusy || !ui["permission-status"].textContent;
     updateSelectionControls();
   }
 
@@ -420,11 +447,12 @@
 
   async function scanResources() {
     const profile = selectedProfile();
-    if (scanBusy || deleteBusy || !profilesReady || profile === undefined) return;
+    if (scanBusy || deleteBusy || permissionBusy || !profilesReady || profile === undefined) return;
     importVersion += 1;
     scanBusy = true;
     scanValid = false;
     selection.clear();
+    ui["permission-status"].textContent = "";
     ui["import-error"].hidden = true;
     ui["scan-error"].hidden = true;
     ui["scan-status"].textContent = `Scanning with ${profileLabel(profile)}…`;
@@ -444,6 +472,52 @@
     } finally {
       scanBusy = false;
       updateScanControls();
+      if (ui.sort.value === "delete") render();
+    }
+  }
+
+  async function checkDeletePermissions() {
+    const scan = liveScan;
+    if (permissionBusy || deleteBusy || ui["delete-dialog"].open || !canUseScan(scan)) return;
+    const items = new Map(resources.filter(hasDeleteAction).map((item) => [item.deletion.id, item]));
+    if (!items.size) return;
+
+    importVersion += 1;
+    permissionBusy = true;
+    ui["permission-status"].textContent = "Checking delete permissions with IAM policy simulation…";
+    updateScanControls();
+    try {
+      const response = await inventoryRequest("/api/delete-permissions", { scan_id: scan.id });
+      if (!canUseScan(scan)) return;
+      const statuses = new Map();
+      const invalid = "The local AWS Inventory server returned invalid permission results.";
+      if (!Array.isArray(response?.results)) throw new Error(invalid);
+      for (const result of response.results) {
+        const id = result?.resource_id;
+        if (!items.has(id) || statuses.has(id) || !permissionLabels.has(result.status)) throw new Error(invalid);
+        statuses.set(id, result.status);
+      }
+
+      const counts = { allowed: 0, denied: 0, unknown: 0 };
+      for (const [id, item] of items) {
+        item.permission = statuses.get(id) ?? "unknown";
+        counts[item.permission] += 1;
+        if (item.permission === "denied") selection.delete(item);
+      }
+      const results = `${number.format(counts.allowed)} allowed, ${number.format(counts.denied)} denied, ${number.format(counts.unknown)} unverified.`;
+      const note = typeof response.message === "string" && response.message ? ` ${response.message}` : "";
+      ui["permission-status"].textContent = `IAM policy simulation found ${results}${note} AWS makes the final decision when you delete.`;
+    } catch (error) {
+      if (error.requiresScan) {
+        scanValid = false;
+        selection.clear();
+      }
+      ui["permission-status"].textContent = error.message;
+    } finally {
+      permissionBusy = false;
+      updateScanControls();
+      if (ui.sort.value === "delete") render();
+      if (ui.details.open && detailItem !== null) openResource(detailItem);
     }
   }
 
@@ -452,32 +526,46 @@
       selectedProfile() === scan.profile);
   }
 
-  function deletionAvailable(item) {
+  function hasDeleteAction(item) {
     return item.deletion !== null && item.deletionResult === null;
   }
 
+  function deletionAvailable(item) {
+    return hasDeleteAction(item) && item.permission !== "denied";
+  }
+
+  function deletionAvailabilityLabel(item, active) {
+    if (item.deletionResult !== null) return deletionLabels.get(item.deletionResult.status);
+    if (!liveScan) return "Read-only report";
+    if (!active) return "Scan with the selected profile";
+    if (!hasDeleteAction(item)) return "No supported delete action";
+    return permissionLabels.get(item.permission) ?? "Permission unchecked";
+  }
+
   function canDelete(item, scan) {
-    return canUseScan(scan) && deletionAvailable(item);
+    return !permissionBusy && canUseScan(scan) && deletionAvailable(item);
   }
 
   function updateSelectionControls() {
     const active = canUseScan(liveScan);
+    const busy = deleteBusy || permissionBusy;
     let pageHasUnselected = false;
     for (const { item, card, badge } of visibleCards) {
       const selectable = active && deletionAvailable(item);
       const selected = selection.has(item);
-      card.disabled = !selectable || deleteBusy;
+      card.disabled = !selectable || busy;
       if (selectable) card.setAttribute("aria-pressed", String(selected));
       else card.removeAttribute("aria-pressed");
-      badge.hidden = item.deletionResult === null;
-      badge.textContent = deletionLabels.get(item.deletionResult?.status) ?? "";
+      badge.hidden = !active && item.deletionResult === null;
+      badge.textContent = deletionAvailabilityLabel(item, active);
+      badge.dataset.state = item.deletionResult !== null ? "result" : item.permission ?? "";
       if (selectable && !selected) pageHasUnselected = true;
     }
     ui.selection.hidden = !active || !resources.some(deletionAvailable);
     ui["selection-count"].textContent = `${number.format(selection.size)} selected`;
-    ui["select-page"].disabled = deleteBusy || !pageHasUnselected;
-    ui["clear-selection"].disabled = deleteBusy || selection.size === 0;
-    ui["delete-selection"].disabled = deleteBusy || selection.size === 0;
+    ui["select-page"].disabled = busy || !pageHasUnselected;
+    ui["clear-selection"].disabled = busy || selection.size === 0;
+    ui["delete-selection"].disabled = busy || selection.size === 0;
   }
 
   function updateDeleteControls() {
@@ -638,6 +726,7 @@
       deleteBusy = false;
       updateDeleteControls();
       updateScanControls();
+      if (ui.sort.value === "delete") render();
     }
     if (result) {
       closeDeletion();
@@ -683,11 +772,11 @@
   ui.file.addEventListener("change", async () => {
     const file = ui.file.files[0];
     ui.file.value = "";
-    if (!file || scanBusy || deleteBusy) return;
+    if (!file || scanBusy || deleteBusy || permissionBusy) return;
     const version = ++importVersion;
     try {
       const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-      if (version !== importVersion || deleteBusy) return;
+      if (version !== importVersion || deleteBusy || permissionBusy) return;
       useReport(parsed);
       ui["import-error"].hidden = true;
       if (localToken) {
@@ -716,11 +805,13 @@
       ui["scan-status"].textContent = liveScan && selectedProfile() !== liveScan.profile ?
         "Scan with the selected profile to refresh the inventory." : "";
       updateScanControls();
+      if (ui.sort.value === "delete") render();
     });
     ui.scan.addEventListener("click", scanResources);
+    ui["check-delete-permissions"].addEventListener("click", checkDeletePermissions);
     ui["reload-profiles"].addEventListener("click", loadProfiles);
     ui["select-page"].addEventListener("click", () => {
-      if (deleteBusy || !canUseScan(liveScan)) return;
+      if (deleteBusy || permissionBusy || !canUseScan(liveScan)) return;
       for (const { item } of visibleCards) {
         if (deletionAvailable(item)) selection.add(item);
       }

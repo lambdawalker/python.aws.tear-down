@@ -40,6 +40,8 @@ uv run --locked aws-inventory --web
 
 Choose an AWS profile or the default credential chain, then select **Scan**. Use `--profile` to preselect a profile. Use `--no-open` to print the browser URL, or `--port` to choose its local port. The dashboard connects to AWS from the machine running the command.
 
+Choose **Check delete permissions** to simulate the delete actions available for the active scan. This read-only check uses `iam:SimulatePrincipalPolicy` and, for an assumed role such as an SSO profile, `iam:GetRole` to resolve its full IAM ARN. Choose **Sort → Delete availability** to put policy-allowed resources first, followed by unchecked or unverified resources, policy denials, and resources without a delete action. A policy denial disables selection. An unverified resource with a supported delete action remains selectable. AWS evaluates the actual session permissions and resource dependencies when you confirm deletion.
+
 Choose **Info** on an eligible resource card, then choose **Delete resource**. The dialog shows the account, region, identifier, and deletion effect. Type the identifier shown to confirm.
 
 Click eligible cards to select them. Click a selected card again to deselect it. Choose **Delete selected** or press **Delete** to review the selection, including resources on other pages or hidden by a filter. Enter the displayed phrase, such as `DELETE 3`, to confirm the batch. The results show the outcome of each request. AWS may complete accepted requests asynchronously. Scan again to check the resources' current state.
@@ -57,6 +59,9 @@ Delete actions are available for the following native inventory records. AWS enf
 | CloudWatch Logs log group | `logs:DeleteLogGroup` |
 | EventBridge rule or non-default event bus | `events:DeleteRule`, `events:DeleteEventBus` |
 | ACM certificate | `acm:DeleteCertificate` |
+| IAM role without policy attachments or instance profile associations | `iam:DeleteRole` |
+
+IAM deletion covers ordinary roles. The confirmation lists the role and explains which associations to remove before retrying if AWS reports a dependency conflict. Service-linked roles and IAM Identity Center reserved roles are browse-only.
 
 Close the server with Ctrl+C. JSON imports and HTML exports are available for offline browsing.
 

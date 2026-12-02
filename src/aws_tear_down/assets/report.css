@@ -141,7 +141,10 @@ h2 { font-size: 1rem; font-weight: 670; }
 .card-meta { margin-top: auto; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
 .badge { display: inline-flex; max-width: 100%; align-items: center; padding: 1px 6px; border: 1px solid var(--subtle-border); border-radius: 4px; background: var(--elevated); color: var(--muted); font-size: .75rem; font-weight: 560; overflow-wrap: anywhere; }
 .badge.sample { background: var(--blue-fill); color: var(--blue); border-color: var(--focus); }
-.badge.card-deletion-status { align-self: flex-start; background: var(--amber-fill); color: var(--amber); border-color: var(--amber); }
+.card-deletion-status { align-self: flex-start; }
+.card-deletion-status[data-state="allowed"] { background: var(--mint-fill); color: var(--mint); border-color: var(--mint); }
+.card-deletion-status[data-state="denied"] { background: var(--danger-fill); color: var(--danger); border-color: var(--danger); }
+.card-deletion-status[data-state="result"] { background: var(--amber-fill); color: var(--amber); border-color: var(--amber); }
 .card-date { font-size: .813rem; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .card-date.unknown { font-style: italic; }
 

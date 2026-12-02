@@ -39,9 +39,11 @@
           </select>
         </label>
         <button id="scan" class="button primary" type="button" disabled>Scan</button>
+        <button id="check-delete-permissions" class="button" type="button" hidden>Check delete permissions</button>
         <button id="reload-profiles" class="button" type="button" hidden>Reload profiles</button>
       </div>
       <p id="scan-status" class="scan-status" role="status"></p>
+      <p id="permission-status" class="scan-status" role="status" hidden></p>
       <p id="scan-error" class="notice scan-error" role="alert" hidden></p>
     </section>
     <section id="welcome" class="empty welcome" hidden>
@@ -96,6 +98,7 @@
               <option value="type-desc">Type · Z to A</option>
               <option value="name">Name · A to Z</option>
               <option value="region">Region · A to Z</option>
+              <option value="delete">Delete availability</option>
             </select>
           </label>
           <label class="field date-field"><span>Created from (UTC)</span><input type="date" id="from"></label>
