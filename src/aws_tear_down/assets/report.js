@@ -1,20 +1,23 @@
 (() => {
   "use strict";
 
-  const PAGE_SIZE = 48;
+  const DEFAULT_PAGE_SIZE = 48;
+  const PAGE_SIZE_KEY = "aws-inventory.resources-per-page";
   const byId = (id) => document.getElementById(id);
   const localToken = document.querySelector('meta[name="aws-inventory-token"]');
   const ui = Object.fromEntries([
     "open-file", "file", "import-error", "welcome", "welcome-message", "dashboard", "heading", "sample", "account",
     "header-account", "header-account-id",
-    "resource-count", "type-count", "region-count", "issues", "filters", "search",
-    "sort", "from", "through", "date-state", "dates-toggle", "dates-active", "date-filters",
+    "resource-count", "type-count", "region-count", "not-deletable-count", "not-deletable-note",
+    "issues", "filters", "search",
+    "sort", "sort-ascending", "sort-descending", "from", "through", "date-state", "dates-toggle", "dates-active", "date-filters",
     "region-search", "region-options", "region-active", "region-clear", "region-resize",
     "type-search", "type-options", "type-active", "type-clear", "type-resize",
     "result-count", "results-heading", "view-table", "view-grid",
+    "settings-open", "settings-dialog", "settings-form", "settings-close", "page-size",
     "selection", "selected-total", "select-page", "select-page-all", "clear-selection", "delete-selection", "delete-results",
     "delete-results-title", "delete-results-summary", "delete-results-list", "dismiss-delete-results", "rescan-delete-results",
-    "cards", "card", "table-wrap", "table-body", "row", "empty", "empty-message", "pagination", "previous", "page",
+    "cards", "card", "table-wrap", "table-body", "row", "empty", "empty-message", "previous", "page",
     "next", "details", "detail-title", "detail-content", "resource-actions",
     "local-scan", "scan-controls", "aws-profile", "scan", "scan-label", "reload-profiles", "scan-status",
     "check-delete-permissions", "permission-status",
@@ -81,6 +84,8 @@
   let visibleResources = [];
   let view = "table";
   const selection = new Set();
+  const sortDirections = new Map();
+  let pageSize = loadPageSize();
   let currentPage = 0;
   let importVersion = 0;
   let profilesReady = false;
@@ -91,6 +96,38 @@
   let deleteBusy = false;
   let permissionBusy = false;
   let detailItem = null;
+
+  function validPageSize(size) {
+    const input = ui["page-size"];
+    return Number.isInteger(size) && size >= Number(input.min) && size <= Number(input.max);
+  }
+
+  function loadPageSize() {
+    try {
+      const stored = Number(localStorage.getItem(PAGE_SIZE_KEY));
+      if (validPageSize(stored)) return stored;
+    } catch {
+      // Storage may be unavailable for offline reports.
+    }
+    return DEFAULT_PAGE_SIZE;
+  }
+
+  function applyPageSize(event) {
+    event.preventDefault();
+    const next = ui["page-size"].valueAsNumber;
+    if (!validPageSize(next)) return;
+    if (next !== pageSize) {
+      currentPage = Math.floor(currentPage * pageSize / next);
+      pageSize = next;
+      try {
+        localStorage.setItem(PAGE_SIZE_KEY, String(next));
+      } catch {
+        // Keep the new size in the current dashboard even without storage.
+      }
+      render();
+    }
+    ui["settings-dialog"].close();
+  }
 
   function validate(inventory) {
     if (
@@ -278,6 +315,7 @@
       partial ? "Partial scan" : "No reported issues";
     ui.welcome.hidden = true;
     ui.dashboard.hidden = false;
+    updateDeletionMetric();
     ui.filters.reset();
     render();
   }
@@ -288,19 +326,34 @@
     return item.permission === "allowed" ? 0 : 1;
   }
 
-  function sortItems(a, b, sort, active) {
+  function sortDirectionFor(sort) {
+    return sortDirections.get(sort) ?? (sort === "date" ? "desc" : "asc");
+  }
+
+  function setSortDirection(direction) {
+    const sort = ui.sort.value;
+    if (direction === sortDirectionFor(sort)) return;
+    sortDirections.set(sort, direction);
+    currentPage = 0;
+    render();
+  }
+
+  function sortItems(a, b, sort, direction, active) {
     let order = 0;
-    if (sort === "newest" || sort === "oldest") {
+    if (sort === "date") {
       if ((a.created === null) !== (b.created === null)) return a.created === null ? 1 : -1;
-      if (a.created && b.created) order = (a.created - b.created) * (sort === "newest" ? -1 : 1);
-    } else if (sort === "type-asc" || sort === "type-desc") {
-      order = compare(a.type, b.type) * (sort === "type-desc" ? -1 : 1);
+      if (a.created && b.created) order = a.created - b.created;
+    } else if (sort === "type") {
+      order = compare(a.type, b.type);
     } else if (sort === "region") {
       order = compare(regionLabel(a.region), regionLabel(b.region));
     } else if (sort === "delete") {
       order = deletionRank(a, active) - deletionRank(b, active);
+    } else if (sort === "name") {
+      order = compare(a.name, b.name);
     }
-    return order || compare(a.name, b.name) || compare(a.type, b.type) || compare(a.id, b.id);
+    return order * (direction === "desc" ? -1 : 1) ||
+      compare(a.name, b.name) || compare(a.type, b.type) || compare(a.id, b.id);
   }
 
   function render() {
@@ -313,6 +366,9 @@
     ui["dates-active"].hidden = dateCount === 0;
     ui["dates-active"].textContent = number.format(dateCount);
     const sort = ui.sort.value;
+    const direction = sortDirectionFor(sort);
+    ui["sort-ascending"].setAttribute("aria-pressed", String(direction === "asc"));
+    ui["sort-descending"].setAttribute("aria-pressed", String(direction === "desc"));
     const active = canUseScan(liveScan);
     const reversed = minDay && maxDay && minDay > maxDay;
     const matches = reversed ? [] : resources.filter((item) =>
@@ -322,11 +378,11 @@
       (!minDay || (item.day && item.day >= minDay)) &&
       (!maxDay || (item.day && item.day <= maxDay)) &&
       terms.every((term) => item.searchable.includes(term))
-    ).sort((a, b) => sortItems(a, b, sort, active));
-    const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
-    currentPage = Math.min(currentPage, pages - 1);
-    const start = currentPage * PAGE_SIZE;
-    const end = Math.min(start + PAGE_SIZE, matches.length);
+    ).sort((a, b) => sortItems(a, b, sort, direction, active));
+    const pages = Math.ceil(matches.length / pageSize);
+    currentPage = Math.max(0, Math.min(currentPage, pages - 1));
+    const start = currentPage * pageSize;
+    const end = Math.min(start + pageSize, matches.length);
     const table = view === "table";
     ui["table-wrap"].hidden = !table || matches.length === 0;
     ui.cards.hidden = table || matches.length === 0;
@@ -342,10 +398,9 @@
       "0 results";
     ui["result-count"].textContent = matches.length === resources.length ?
       shown : `${shown} · ${number.format(resources.length)} total`;
-    ui.pagination.hidden = pages === 1;
     ui.previous.disabled = currentPage === 0;
-    ui.next.disabled = currentPage === pages - 1;
-    ui.page.textContent = "Page " + (currentPage + 1) + " of " + pages;
+    ui.next.disabled = currentPage + 1 >= pages;
+    ui.page.textContent = `Page ${number.format(pages ? currentPage + 1 : 0)} of ${number.format(pages)}`;
   }
 
   function setView(next) {
@@ -583,6 +638,7 @@
     check.disabled = busy;
     check.textContent = permissionBusy ? "Checking delete permissions…" : "Check delete permissions";
     ui["permission-status"].hidden = !rescan || scanBusy || !ui["permission-status"].textContent;
+    updateDeletionMetric();
     updateSelectionControls();
   }
 
@@ -689,6 +745,39 @@
   function canUseScan(scan) {
     return Boolean(localToken && scan && scan === liveScan && scanValid && !scanBusy &&
       selectedProfile() === scan.profile);
+  }
+
+  function updateDeletionMetric() {
+    const count = ui["not-deletable-count"];
+    const note = ui["not-deletable-note"];
+    if (!canUseScan(liveScan)) {
+      count.textContent = "—";
+      note.textContent = scanBusy ? "Scanning…" :
+        liveScan ? "Scan with the selected profile" : "Live scan required";
+      return;
+    }
+
+    let unsupported = 0;
+    let denied = 0;
+    let unchecked = 0;
+    let unverified = 0;
+    for (const item of resources) {
+      if (item.deletion === null) unsupported += 1;
+      else if (item.deletionResult !== null) continue;
+      else if (item.permission === "denied") denied += 1;
+      else if (item.permission === null) unchecked += 1;
+      else if (item.permission === "unknown") unverified += 1;
+    }
+    const unsupportedLabel = `${number.format(unsupported)} unsupported`;
+    if (unchecked) {
+      count.textContent = "—";
+      note.textContent = `${unsupportedLabel} · ${permissionBusy ? "Checking permissions…" : "Check delete permissions"}`;
+    } else {
+      count.textContent = number.format(denied + unsupported);
+      const breakdown = [`${number.format(denied)} policy denied`, unsupportedLabel];
+      if (unverified) breakdown.push(`${number.format(unverified)} unverified`);
+      note.textContent = breakdown.join(" · ");
+    }
   }
 
   function hasDeleteAction(item) {
@@ -919,7 +1008,8 @@
 
   function deleteShortcut(event) {
     if (event.key !== "Delete" || event.repeat || event.defaultPrevented || event.isComposing ||
-        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || ui.details.open || ui["delete-dialog"].open) return;
+        event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+        ui.details.open || ui["delete-dialog"].open || ui["settings-dialog"].open) return;
     const target = event.target;
     if (target instanceof Element && (target.isContentEditable ||
         target.closest('input:not([type="checkbox"]), textarea, select, [role="textbox"]'))) return;
@@ -939,6 +1029,7 @@
       ui[`${kind}-search`].value = "";
       updateFacet(kind);
     }
+    sortDirections.clear();
     toggleDates(false);
     currentPage = 0;
     requestAnimationFrame(render);
@@ -953,9 +1044,18 @@
       render();
     });
   }
+  ui["sort-ascending"].addEventListener("click", () => setSortDirection("asc"));
+  ui["sort-descending"].addEventListener("click", () => setSortDirection("desc"));
   ui["dates-toggle"].addEventListener("click", () => toggleDates(ui["date-filters"].hidden));
   ui["view-table"].addEventListener("click", () => setView("table"));
   ui["view-grid"].addEventListener("click", () => setView("grid"));
+  ui["settings-open"].addEventListener("click", () => {
+    ui["page-size"].value = pageSize;
+    ui["settings-dialog"].showModal();
+    ui["page-size"].focus();
+  });
+  ui["settings-close"].addEventListener("click", () => ui["settings-dialog"].close());
+  ui["settings-form"].addEventListener("submit", applyPageSize);
   ui.previous.addEventListener("click", () => {
     currentPage -= 1;
     render();
