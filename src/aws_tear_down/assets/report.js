@@ -21,7 +21,8 @@
     "next", "details", "detail-title", "detail-content", "resource-actions",
     "local-scan", "scan-controls", "aws-profile", "scan", "scan-label", "reload-profiles", "scan-status",
     "check-delete-permissions", "permission-status",
-    "scan-error", "scan-context", "scan-profile", "delete-dialog", "delete-title", "delete-close", "delete-form",
+    "scan-error", "scan-error-message", "scan-diagnostic", "sso-recovery", "sso-login", "sso-login-note",
+    "scan-context", "scan-profile", "delete-dialog", "delete-title", "delete-close", "delete-form",
     "delete-target", "delete-identifier", "delete-confirmation", "delete-confirmation-label", "delete-validation",
     "delete-error", "delete-submit",
   ].map((id) => [id, byId(id)]));
@@ -90,6 +91,8 @@
   let importVersion = 0;
   let profilesReady = false;
   let scanBusy = false;
+  let ssoBusy = false;
+  let ssoRecovery = null;
   let liveScan = null;
   let scanValid = false;
   let pendingDeletion = null;
@@ -602,6 +605,8 @@
       const error = new Error(payload?.error || "The local AWS Inventory server could not complete the request.");
       error.status = response.status;
       error.requiresScan = payload?.requires_scan === true;
+      error.ssoProfile = typeof payload?.sso_profile === "string" ? payload.sso_profile : "";
+      error.diagnostic = typeof payload?.diagnostic === "string" ? payload.diagnostic : "";
       throw error;
     }
     return payload;
@@ -622,16 +627,37 @@
     ui["scan-status"].dataset.state = state;
   }
 
+  function clearScanError() {
+    ssoRecovery = null;
+    ui["scan-error"].hidden = true;
+    ui["sso-recovery"].hidden = true;
+  }
+
+  function showScanError(error, recovery = null) {
+    ssoRecovery = recovery;
+    ui["scan-error-message"].textContent = error.message;
+    ui["scan-diagnostic"].textContent = error.diagnostic || "";
+    ui["scan-diagnostic"].hidden = !error.diagnostic;
+    ui["sso-recovery"].hidden = !recovery;
+    ui["sso-login-note"].textContent = recovery ? `Opens AWS sign-in for ${recovery.loginProfile}.` : "";
+    ui["scan-error"].hidden = false;
+  }
+
+  function dashboardBusy() {
+    return scanBusy || deleteBusy || permissionBusy || ssoBusy;
+  }
+
   function updateScanControls() {
     const profile = selectedProfile();
     const rescan = liveScan && liveScan.profile === profile;
-    const busy = scanBusy || deleteBusy || permissionBusy;
+    const busy = dashboardBusy();
     ui["aws-profile"].disabled = busy || !profilesReady;
     ui.scan.disabled = busy || !profilesReady || profile === undefined;
     ui["scan-label"].textContent = scanBusy ? "Scanning…" : rescan ? "Rescan" : "Scan";
     ui["open-file"].disabled = busy;
     ui["rescan-delete-results"].disabled = busy || !profilesReady || !rescan;
-    ui["scan-controls"].setAttribute("aria-busy", String(scanBusy || permissionBusy));
+    ui["scan-controls"].setAttribute("aria-busy", String(scanBusy || permissionBusy || ssoBusy));
+    ui["sso-login"].disabled = busy;
     const check = ui["check-delete-permissions"];
     const active = canUseScan(liveScan);
     check.hidden = !active || !resources.some(hasDeleteAction);
@@ -644,7 +670,7 @@
 
   async function loadProfiles() {
     setScanStatus("Loading AWS profiles…");
-    ui["scan-error"].hidden = true;
+    clearScanError();
     ui["reload-profiles"].hidden = true;
     try {
       const data = await inventoryRequest("/api/profiles");
@@ -657,8 +683,7 @@
       }
       profilesReady = true;
     } catch (error) {
-      ui["scan-error"].textContent = error.message;
-      ui["scan-error"].hidden = false;
+      showScanError(error);
       ui["reload-profiles"].hidden = false;
     } finally {
       setScanStatus("");
@@ -668,14 +693,14 @@
 
   async function scanResources() {
     const profile = selectedProfile();
-    if (scanBusy || deleteBusy || permissionBusy || !profilesReady || profile === undefined) return;
+    if (dashboardBusy() || !profilesReady || profile === undefined) return;
     importVersion += 1;
     scanBusy = true;
     scanValid = false;
     selection.clear();
     ui["permission-status"].textContent = "";
     ui["import-error"].hidden = true;
-    ui["scan-error"].hidden = true;
+    clearScanError();
     setScanStatus(`Scanning with ${profileLabel(profile)}…`);
     updateScanControls();
     try {
@@ -688,13 +713,35 @@
       ui.heading.focus();
     } catch (error) {
       setScanStatus(report ? "The previous inventory is available to browse." : "");
-      ui["scan-error"].textContent = error.message;
-      ui["scan-error"].hidden = false;
+      const recovery = error.ssoProfile ? { profile, loginProfile: error.ssoProfile } : null;
+      showScanError(error, recovery);
     } finally {
       scanBusy = false;
       updateScanControls();
       if (ui.sort.value === "delete") render();
     }
+  }
+
+  async function signInForScan() {
+    const recovery = ssoRecovery;
+    if (!recovery || dashboardBusy() || selectedProfile() !== recovery.profile) return;
+
+    importVersion += 1;
+    ssoBusy = true;
+    setScanStatus("Waiting for AWS SSO…");
+    ui["sso-login-note"].textContent = `Complete AWS sign-in for ${recovery.loginProfile} in your browser. The scan will retry automatically.`;
+    updateScanControls();
+    try {
+      await inventoryRequest("/api/sso-login", { profile: recovery.profile });
+    } catch (error) {
+      setScanStatus(report ? "The previous inventory is available to browse." : "");
+      showScanError(error, error.requiresScan ? null : recovery);
+      return;
+    } finally {
+      ssoBusy = false;
+      updateScanControls();
+    }
+    await scanResources();
   }
 
   async function checkDeletePermissions() {
@@ -743,7 +790,7 @@
   }
 
   function canUseScan(scan) {
-    return Boolean(localToken && scan && scan === liveScan && scanValid && !scanBusy &&
+    return Boolean(localToken && scan && scan === liveScan && scanValid && !scanBusy && !ssoBusy &&
       selectedProfile() === scan.profile);
   }
 
@@ -1069,14 +1116,15 @@
   ui.file.addEventListener("change", async () => {
     const file = ui.file.files[0];
     ui.file.value = "";
-    if (!file || scanBusy || deleteBusy || permissionBusy) return;
+    if (!file || dashboardBusy()) return;
     const version = ++importVersion;
     try {
       const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
-      if (version !== importVersion || deleteBusy || permissionBusy) return;
+      if (version !== importVersion || dashboardBusy()) return;
       useReport(parsed);
       ui["import-error"].hidden = true;
       if (localToken) {
+        clearScanError();
         if (ui["delete-dialog"].open) closeDeletion();
         if (ui.details.open) ui.details.close();
         setScanStatus("Viewing an imported JSON report.");
@@ -1101,7 +1149,7 @@
     ui["local-scan"].hidden = false;
     ui["aws-profile"].addEventListener("change", () => {
       selection.clear();
-      ui["scan-error"].hidden = true;
+      clearScanError();
       if (liveScan && selectedProfile() !== liveScan.profile) {
         setScanStatus("Scan with the selected profile to refresh the inventory.");
       } else if (canUseScan(liveScan)) {
@@ -1113,6 +1161,7 @@
       if (ui.sort.value === "delete") render();
     });
     ui.scan.addEventListener("click", scanResources);
+    ui["sso-login"].addEventListener("click", signInForScan);
     ui["check-delete-permissions"].addEventListener("click", checkDeletePermissions);
     ui["reload-profiles"].addEventListener("click", loadProfiles);
     ui["select-page"].addEventListener("click", () => selectPage(true));

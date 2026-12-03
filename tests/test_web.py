@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.client import HTTPConnection
@@ -7,14 +8,20 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    TokenRetrievalError,
+)
 
-from aws_tear_down import InventoryResult, Resource, _web
+from aws_tear_down import InventoryResult, Resource, _sso, _web, inventory
 
 ACCOUNT = "123456789012"
 REGION = "us-east-1"
 OTHER_REGION = "us-west-2"
 TOKEN_HEADER = "X-AWS-Inventory-Token"
+SSO_PROFILE = "Team audit!"
+SSO_SECRET = "https://login.example.test/?code=secret-device-token"
 
 
 class Dashboard:
@@ -165,6 +172,55 @@ def dashboard(fake_aws):
             thread.join()
 
 
+@pytest.fixture
+def sso_scan(fake_aws, monkeypatch, tmp_path):
+    config = tmp_path / "config"
+    config.write_text(
+        "[default]\nsso_session = login\nsso_account_id = 123456789012\n"
+        "sso_role_name = ReadOnly\n"
+        f'[profile "{SSO_PROFILE}"]\nsso_session = login\n'
+        "sso_account_id = 123456789012\nsso_role_name = ReadOnly\n"
+        f"[profile deploy]\nsource_profile = {SSO_PROFILE}\n"
+        "role_arn = arn:aws:iam::123456789012:role/release\n"
+        "[profile unrelated]\nregion = us-east-1\n"
+        "[sso-session login]\nsso_region = us-east-1\n"
+        "sso_start_url = https://example.awsapps.com/start\n"
+    )
+    for name in ("AWS_DEFAULT_PROFILE", "AWS_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+
+    state = SimpleNamespace(
+        error=TokenRetrievalError(provider="sso", error_msg=SSO_SECRET),
+        authenticated=False,
+        calls=[],
+    )
+
+    def identity():
+        raise state.error
+
+    def scan(**options):
+        if state.authenticated:
+            return fake_aws.scan(**options)
+        return inventory.list_resources(**options)
+
+    def get_aws(name):
+        assert name in {"aws", "aws.exe"}
+        return "/fake tools/aws"
+
+    def login(args, **kwargs):
+        state.calls.append((args, kwargs))
+        state.authenticated = True
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(
+        inventory, "client", lambda *args: SimpleNamespace(get_caller_identity=identity)
+    )
+    monkeypatch.setattr(_web, "list_resources", scan)
+    monkeypatch.setattr(_sso.shutil, "which", get_aws)
+    monkeypatch.setattr(_sso.subprocess, "run", login)
+    return state
+
+
 def delete_payload(scan, index=0):
     delete = scan["resources"][index]["delete"]
     return {
@@ -211,6 +267,8 @@ def test_opening_dashboard_and_listing_profiles_do_not_scan(
         ("GET", "/api/profiles", {"Host": "127.0.0.1"}),
         ("POST", "/api/scan", {"Origin": None}),
         ("POST", "/api/scan", {"Origin": "http://127.0.0.1"}),
+        ("POST", "/api/sso-login", {TOKEN_HEADER: None}),
+        ("POST", "/api/sso-login", {"Origin": "https://example.test"}),
         ("POST", "/api/delete-permissions", {TOKEN_HEADER: None}),
         ("POST", "/api/delete-permissions", {"Origin": "https://example.test"}),
         ("POST", "/api/delete", {"Origin": "https://example.test"}),
@@ -231,6 +289,9 @@ def test_api_rejects_untrusted_requests(dashboard, fake_aws, method, path, heade
         ("/api/scan", "{"),
         ("/api/scan", "null"),
         ("/api/scan", '{"profile": 1}'),
+        ("/api/sso-login", "{}"),
+        ("/api/sso-login", '{"profile": false}'),
+        ("/api/sso-login", '{"profile": "audit", "command": "sso-login"}'),
         ("/api/delete-permissions", "{}"),
         ("/api/delete-permissions", '{"scan_id": false}'),
         ("/api/delete-permissions", '{"scan_id": "a", "resource_ids": []}'),
@@ -427,6 +488,116 @@ def test_failed_scan_reports_aws_error_and_invalidates_old_actions(
     assert dashboard.post("/api/scan", {"profile": "audit"})[0] == 502
     assert dashboard.post("/api/delete", delete_payload(scan))[0] == 409
     assert fake_aws.deletions == []
+
+
+@pytest.mark.parametrize(
+    ("profile", "login_profile"),
+    [(SSO_PROFILE, SSO_PROFILE), ("deploy", SSO_PROFILE), (None, "default")],
+)
+def test_sso_login_recovers_failed_scan(dashboard, sso_scan, profile, login_profile):
+    request = {"profile": profile}
+    assert dashboard.post("/api/sso-login", request)[0] == 409
+    status, body = dashboard.post("/api/scan", request)
+    assert status == 401
+    error = json.loads(body)
+    assert error["sso_profile"] == login_profile
+    assert "TokenRetrievalError" in error["diagnostic"]
+    assert "GetCallerIdentity" in error["diagnostic"]
+    assert SSO_SECRET.encode() not in body
+
+    assert dashboard.post("/api/sso-login", {"profile": "unrelated"})[0] == 409
+    assert dashboard.request(
+        "POST",
+        "/api/sso-login",
+        body=json.dumps(request),
+        headers={TOKEN_HEADER: None},
+    )[0] == 403
+    assert sso_scan.calls == []
+
+    status, body = dashboard.post("/api/sso-login", request)
+    assert status == 200
+    assert json.loads(body)["message"]
+    [(args, kwargs)] = sso_scan.calls
+    assert args == [
+        "/fake tools/aws",
+        "sso",
+        "login",
+        f"--profile={login_profile}",
+        "--no-cli-pager",
+        "--no-cli-auto-prompt",
+    ]
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["timeout"] == 300
+    assert kwargs["check"] is True
+    assert not kwargs.get("shell", False)
+    assert kwargs["env"]["AWS_IGNORE_CONFIGURED_ENDPOINT_URLS"] == "true"
+    assert dashboard.post("/api/sso-login", request)[0] == 409
+    assert dashboard.scan(profile)["profile"] == profile
+
+
+def test_non_sso_failure_stales_preceding_sso_login(dashboard, sso_scan):
+    profile = {"profile": SSO_PROFILE}
+    assert dashboard.post("/api/scan", profile)[0] == 401
+    sso_scan.error = TokenRetrievalError(provider="login", error_msg=SSO_SECRET)
+
+    status, body = dashboard.post("/api/scan", profile)
+    assert status >= 400
+    error = json.loads(body)
+    assert "sso_profile" not in error
+    assert "TokenRetrievalError" in error["diagnostic"]
+    assert SSO_SECRET.encode() not in body
+    assert dashboard.post("/api/sso-login", profile)[0] == 409
+    assert sso_scan.calls == []
+
+
+def test_identity_diagnostic_keeps_aws_code_and_request_id(dashboard, sso_scan):
+    sso_scan.error = ClientError(
+        {
+            "Error": {"Code": "AccessDenied", "Message": SSO_SECRET},
+            "ResponseMetadata": {"RequestId": "test-request-123"},
+        },
+        "GetCallerIdentity",
+    )
+
+    status, body = dashboard.post("/api/scan", {"profile": SSO_PROFILE})
+    assert status >= 400
+    error = json.loads(body)
+    assert "sso_profile" not in error
+    for value in ("GetCallerIdentity", "AccessDenied", "test-request-123"):
+        assert value in error["diagnostic"]
+    assert SSO_SECRET.encode() not in body
+
+
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [("missing", 503), ("timeout", 504), ("exit", 502), ("launch", 502)],
+)
+def test_failed_sso_login_is_safe_and_can_be_retried(
+    dashboard, sso_scan, monkeypatch, failure, status
+):
+    request = {"profile": "deploy"}
+    assert dashboard.post("/api/scan", request)[0] == 401
+
+    def fail(args, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"], output=SSO_SECRET)
+        if failure == "exit":
+            raise subprocess.CalledProcessError(17, args, stderr=SSO_SECRET)
+        raise OSError(SSO_SECRET)
+
+    with monkeypatch.context() as patch:
+        if failure == "missing":
+            patch.setattr(_sso.shutil, "which", lambda _name: None)
+        else:
+            patch.setattr(_sso.subprocess, "run", fail)
+        response_status, body = dashboard.post("/api/sso-login", request)
+    assert response_status == status
+    error = json.loads(body)
+    assert error["sso_profile"] == SSO_PROFILE
+    assert error["diagnostic"]
+    assert SSO_SECRET.encode() not in body
+    assert dashboard.post("/api/sso-login", request)[0] == 200
+    assert dashboard.scan("deploy")["profile"] == "deploy"
 
 
 def test_delete_reports_aws_rejection(dashboard, fake_aws, monkeypatch):

@@ -52,6 +52,8 @@ In Windows PowerShell, use the batch launcher.
 
 Both scripts launch the dashboard with uv. Pass `--profile` to preselect a profile, `--no-open` to print the browser URL, or `--port` to choose its local port. In the dashboard, choose an AWS profile or the default credential chain and select **Scan**.
 
+If Scan reports an expired or unavailable IAM Identity Center session, select **Sign in with AWS SSO**. The dashboard uses AWS CLI v2 on the machine running the server and retries the scan after you complete sign-in. You can also run `aws sso login --profile development` in a terminal with your SSO profile, then select **Scan**. If sign-in or scanning fails, share the diagnostic shown in the dashboard.
+
 Choose **Check delete permissions** to simulate the delete actions available for the active scan. This read-only check uses `iam:SimulatePrincipalPolicy` and, for an assumed role such as an SSO profile, `iam:GetRole` to resolve its full IAM ARN. Choose **Sort → Delete availability** to put policy-allowed resources first, followed by unchecked or unverified resources, policy denials, and resources without a delete action. A policy denial disables selection. An unverified resource with a supported delete action remains selectable. AWS evaluates the actual session permissions and resource dependencies when you confirm deletion.
 
 The **Not deletable** card shows how many resources in the current profile's scan were denied by the simulation or have no supported delete action. Unverified resources are listed separately from the count.

@@ -77,6 +77,8 @@ code { font-family: var(--mono); }
 .scan-feedback { display: grid; gap: 8px; }
 .scan-feedback > :not([hidden]):not(:empty) { margin-bottom: 12px; }
 .scan-feedback .scan-status:not(:empty) { padding: 9px 12px; border: 1px solid var(--subtle-border); border-radius: 5px; background: var(--surface); }
+.scan-diagnostic { margin-top: 4px; font-family: var(--mono); font-size: .8125rem; }
+.sso-recovery { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; margin-top: 9px; }
 
 .main { padding: 31px 0 24px; }
 .page-heading, .heading-line { display: flex; align-items: center; gap: 12px; }

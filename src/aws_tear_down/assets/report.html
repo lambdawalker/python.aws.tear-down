@@ -52,7 +52,16 @@
     <p id="import-error" class="notice" role="alert" hidden></p>
     <div class="scan-feedback">
       <p id="permission-status" class="scan-status" role="status" hidden></p>
-      <p id="scan-error" class="notice scan-error" role="alert" hidden></p>
+      <div id="scan-error" class="notice scan-error" hidden>
+        <div role="alert">
+          <p id="scan-error-message"></p>
+          <p id="scan-diagnostic" class="scan-diagnostic" hidden></p>
+        </div>
+        <div id="sso-recovery" class="sso-recovery" hidden>
+          <button id="sso-login" class="button" type="button">Sign in with AWS SSO</button>
+          <p id="sso-login-note" role="status"></p>
+        </div>
+      </div>
     </div>
     <section id="welcome" class="empty welcome" hidden>
       <h1>Resource inventory</h1>
