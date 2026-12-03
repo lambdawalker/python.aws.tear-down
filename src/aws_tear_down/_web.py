@@ -1,6 +1,8 @@
 """Serve the inventory dashboard on the loopback interface."""
 
 import json
+import re
+import subprocess
 import sys
 import webbrowser
 from dataclasses import dataclass
@@ -13,12 +15,13 @@ from typing import Any, cast
 
 import boto3
 from botocore.exceptions import ClientError
-from botocore.session import get_session
+from botocore.session import Session, get_session
 
 from ._delete import DeleteAction, DeletionBlocked, deletion_action
 from ._permissions import check_delete_permissions
 from ._report import render_html
 from ._scan import AWS_ERRORS, aws_issue, client
+from ._sso import is_sso_token_error, run_sso_login, sso_profile
 from .inventory import InventoryError, list_resources
 
 _LOOPBACK = "127.0.0.1"
@@ -26,6 +29,7 @@ _TOKEN_HEADER = "X-AWS-Inventory-Token"
 _MAX_BODY = 16_384
 _DELETE_REQUESTED = "Scan again to check the resource."
 _RESOURCE_UNAVAILABLE = "This resource is unavailable for deletion. Scan again."
+_DIAGNOSTIC_VALUE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 @dataclass
@@ -40,11 +44,19 @@ class _Scan:
 
 class _RequestError(Exception):
     def __init__(
-        self, status: HTTPStatus, message: str, *, requires_scan: bool = False
+        self,
+        status: HTTPStatus,
+        message: str,
+        *,
+        requires_scan: bool = False,
+        diagnostic: str | None = None,
+        sso_profile: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.requires_scan = requires_scan
+        self.diagnostic = diagnostic
+        self.sso_profile = sso_profile
 
 
 class _UnverifiedDeletion(_RequestError):
@@ -62,6 +74,29 @@ def _aws_error_message(method: str, error: Exception) -> str:
     return f"{issue.code}. {message}"
 
 
+def _credential_diagnostic(operation: str, error: Exception) -> str:
+    code = type(error).__name__
+    request_id = None
+    if isinstance(error, ClientError):
+        service_code = error.response.get("Error", {}).get("Code")
+        if isinstance(service_code, str) and _DIAGNOSTIC_VALUE.fullmatch(service_code):
+            code = service_code
+        request_id = error.response.get("ResponseMetadata", {}).get("RequestId")
+    diagnostic = f"{operation} · {code}"
+    if isinstance(request_id, str) and _DIAGNOSTIC_VALUE.fullmatch(request_id):
+        diagnostic += f" · Request ID {request_id}"
+    return diagnostic
+
+
+def _requested_profile(data: dict[str, Any]) -> str | None:
+    profile = data.get("profile")
+    if set(data) != {"profile"} or (
+        profile is not None and (not isinstance(profile, str) or not profile)
+    ):
+        raise _RequestError(HTTPStatus.BAD_REQUEST, "Choose an AWS profile.")
+    return profile
+
+
 class DashboardServer(ThreadingHTTPServer):
     """One running local dashboard with one active inventory snapshot."""
 
@@ -75,6 +110,7 @@ class DashboardServer(ThreadingHTTPServer):
         self.preferred_profile = preferred_profile
         self.token = token_urlsafe(32)
         self.active: _Scan | None = None
+        self._pending_sso_login: tuple[str | None, str] | None = None
         self.lock = Lock()
         self.html = render_html(None).replace(
             "</head>",
@@ -100,17 +136,26 @@ class DashboardServer(ThreadingHTTPServer):
         }
 
     def scan(self, data: dict[str, Any]) -> dict[str, Any]:
-        profile = data.get("profile")
-        if set(data) != {"profile"} or (
-            profile is not None and (not isinstance(profile, str) or not profile)
-        ):
-            raise _RequestError(HTTPStatus.BAD_REQUEST, "Choose an AWS profile.")
-
+        profile = _requested_profile(data)
         self.active = None
+        self._pending_sso_login = None
         sdk_session = get_session()
         sdk_session.set_config_variable("ignore_configured_endpoint_urls", True)
-        session = boto3.Session(profile_name=profile, botocore_session=sdk_session)
-        inventory = list_resources(session=session, **self.scan_options)
+        try:
+            session = boto3.Session(profile_name=profile, botocore_session=sdk_session)
+        except AWS_ERRORS as error:
+            raise _RequestError(
+                HTTPStatus.BAD_GATEWAY,
+                "Could not load the AWS profile. Check its AWS CLI configuration.",
+                diagnostic=_credential_diagnostic("AWS profile setup", error),
+            ) from error
+        try:
+            inventory = list_resources(session=session, **self.scan_options)
+        except InventoryError as error:
+            cause = error.__cause__
+            if not isinstance(cause, AWS_ERRORS):
+                raise
+            raise self._account_identity_error(sdk_session, profile, cause) from error
         report = inventory.to_dict()
         actions = {}
         for resource, entry in zip(
@@ -145,6 +190,67 @@ class DashboardServer(ThreadingHTTPServer):
         report["scan_id"] = self.active.id
         report["profile"] = profile
         return report
+
+    def _account_identity_error(
+        self, session: Session, profile: str | None, error: Exception
+    ) -> _RequestError:
+        diagnostic = _credential_diagnostic("STS GetCallerIdentity", error)
+        if is_sso_token_error(error) and (login_profile := sso_profile(session, profile)):
+            self._pending_sso_login = (profile, login_profile)
+            return _RequestError(
+                HTTPStatus.UNAUTHORIZED,
+                "AWS IAM Identity Center needs a new sign-in before you can scan.",
+                diagnostic=diagnostic,
+                sso_profile=login_profile,
+            )
+        return _RequestError(
+            HTTPStatus.BAD_REQUEST,
+            "Could not verify AWS account identity. Check the selected profile and its credentials.",
+            diagnostic=diagnostic,
+        )
+
+    def sso_login(self, data: dict[str, Any]) -> dict[str, str]:
+        profile = _requested_profile(data)
+        pending = self._pending_sso_login
+        if pending is None or profile != pending[0]:
+            raise _RequestError(
+                HTTPStatus.CONFLICT,
+                "Scan the selected profile before signing in.",
+                requires_scan=True,
+            )
+        login_profile = pending[1]
+        try:
+            run_sso_login(login_profile)
+        except FileNotFoundError as error:
+            raise _RequestError(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "Install AWS CLI v2 and make sure it is on PATH, then retry sign-in.",
+                diagnostic="AWS CLI v2 executable unavailable",
+                sso_profile=login_profile,
+            ) from error
+        except subprocess.TimeoutExpired as error:
+            raise _RequestError(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                "AWS sign-in timed out. Retry and finish signing in in the browser.",
+                diagnostic="AWS CLI SSO login exceeded five minutes",
+                sso_profile=login_profile,
+            ) from error
+        except subprocess.CalledProcessError as error:
+            raise _RequestError(
+                HTTPStatus.BAD_GATEWAY,
+                "AWS sign-in did not finish. Check the terminal that launched the dashboard.",
+                diagnostic=f"AWS CLI SSO login exited with status {error.returncode}",
+                sso_profile=login_profile,
+            ) from error
+        except OSError as error:
+            raise _RequestError(
+                HTTPStatus.BAD_GATEWAY,
+                "Could not start AWS CLI v2. Check that it is available and can run.",
+                diagnostic=f"AWS CLI launch failed ({type(error).__name__})",
+                sso_profile=login_profile,
+            ) from error
+        self._pending_sso_login = None
+        return {"message": "AWS sign-in completed."}
 
     def delete_permissions(self, data: dict[str, Any]) -> dict[str, Any]:
         if set(data) != {"scan_id"} or not isinstance(data["scan_id"], str):
@@ -318,6 +424,7 @@ class _DashboardRequest(BaseHTTPRequestHandler):
         server = cast(DashboardServer, self.server)
         post_operations = {
             "/api/scan": server.scan,
+            "/api/sso-login": server.sso_login,
             "/api/delete-permissions": server.delete_permissions,
             "/api/delete": server.delete,
             "/api/delete-batch": server.delete_batch,
@@ -348,6 +455,10 @@ class _DashboardRequest(BaseHTTPRequestHandler):
             detail: dict[str, Any] = {"error": str(error)}
             if error.requires_scan:
                 detail["requires_scan"] = True
+            if error.diagnostic is not None:
+                detail["diagnostic"] = error.diagnostic
+            if error.sso_profile is not None:
+                detail["sso_profile"] = error.sso_profile
             self._send_json(error.status, detail)
         except (InventoryError, ValueError) as error:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})

@@ -28,6 +28,8 @@ uv run --locked aws-inventory --profile development --html inventory.html > inve
 
 Open `inventory.html` in a browser. Switch between the **Table** and **Grid** views, search by name, ID, ARN, or type, and sort by creation date, type, name, or region. The **Regions** and **Resource types** panels show counts from the loaded inventory and let you select several entries in each. Use **Dates** to filter by UTC creation date and **Coverage** to see gaps in the scan.
 
+Use **Previous** and **Next** above the results to change pages. Open **Settings** to choose how many resources to show per page. The browser remembers this setting for the dashboard address. Use **Ascending** or **Descending** next to **Sort by** to change the order.
+
 Drag the handle at the bottom of either filter panel to adjust its height. With the handle focused, use **Up** or **Down** to resize it, or **Home** and **End** to reach its minimum and maximum heights.
 
 The generated page includes the inventory and works offline. Choose **Info** on any resource to view its identifiers and sources. Use **Open JSON** to switch to another report in the current tab. The dashboard reads the file in the browser without uploading it. The HTML file contains the same resource identifiers as the JSON report.
@@ -36,13 +38,25 @@ The generated page includes the inventory and works offline. Choose **Info** on 
 
 ### Delete resources in the local dashboard
 
+Start the dashboard on macOS or Linux with the shell launcher.
+
 ```bash
-uv run --locked aws-inventory --web
+./run-server.sh
 ```
 
-Choose an AWS profile or the default credential chain, then select **Scan**. Use `--profile` to preselect a profile. Use `--no-open` to print the browser URL, or `--port` to choose its local port. The dashboard connects to AWS from the machine running the command.
+In Windows PowerShell, use the batch launcher.
+
+```powershell
+.\run-server.bat
+```
+
+Both scripts launch the dashboard with uv. Pass `--profile` to preselect a profile, `--no-open` to print the browser URL, or `--port` to choose its local port. In the dashboard, choose an AWS profile or the default credential chain and select **Scan**.
+
+If Scan reports an expired or unavailable IAM Identity Center session, select **Sign in with AWS SSO**. The dashboard uses AWS CLI v2 on the machine running the server and retries the scan after you complete sign-in. You can also run `aws sso login --profile development` in a terminal with your SSO profile, then select **Scan**. If sign-in or scanning fails, share the diagnostic shown in the dashboard.
 
 Choose **Check delete permissions** to simulate the delete actions available for the active scan. This read-only check uses `iam:SimulatePrincipalPolicy` and, for an assumed role such as an SSO profile, `iam:GetRole` to resolve its full IAM ARN. Choose **Sort → Delete availability** to put policy-allowed resources first, followed by unchecked or unverified resources, policy denials, and resources without a delete action. A policy denial disables selection. An unverified resource with a supported delete action remains selectable. AWS evaluates the actual session permissions and resource dependencies when you confirm deletion.
+
+The **Not deletable** card shows how many resources in the current profile's scan were denied by the simulation or have no supported delete action. Unverified resources are listed separately from the count.
 
 Choose **Info** on an eligible resource, then choose **Delete resource**. The dialog shows the account, region, identifier, and deletion effect. Type the identifier shown to confirm.
 
