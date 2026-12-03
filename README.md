@@ -38,11 +38,19 @@ The generated page includes the inventory and works offline. Choose **Info** on 
 
 ### Delete resources in the local dashboard
 
+Start the dashboard on macOS or Linux with the shell launcher.
+
 ```bash
-uv run --locked aws-inventory --web
+./run-server.sh
 ```
 
-Choose an AWS profile or the default credential chain, then select **Scan**. Use `--profile` to preselect a profile. Use `--no-open` to print the browser URL, or `--port` to choose its local port. The dashboard connects to AWS from the machine running the command.
+In Windows PowerShell, use the batch launcher.
+
+```powershell
+.\run-server.bat
+```
+
+Both scripts launch the dashboard with uv. Pass `--profile` to preselect a profile, `--no-open` to print the browser URL, or `--port` to choose its local port. In the dashboard, choose an AWS profile or the default credential chain and select **Scan**.
 
 Choose **Check delete permissions** to simulate the delete actions available for the active scan. This read-only check uses `iam:SimulatePrincipalPolicy` and, for an assumed role such as an SSO profile, `iam:GetRole` to resolve its full IAM ARN. Choose **Sort → Delete availability** to put policy-allowed resources first, followed by unchecked or unverified resources, policy denials, and resources without a delete action. A policy denial disables selection. An unverified resource with a supported delete action remains selectable. AWS evaluates the actual session permissions and resource dependencies when you confirm deletion.
 

@@ -20,7 +20,7 @@ Repository = "https://github.com/lambdawalker/python.aws.tear-down"
 test = ["pytest>=8"]
 
 [tool.uv.build-backend]
-source-include = ["tests/**", "uv.lock"]
+source-include = ["run-server.bat", "run-server.sh", "tests/**", "uv.lock"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
